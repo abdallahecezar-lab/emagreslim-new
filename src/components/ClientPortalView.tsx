@@ -179,6 +179,9 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
         setPixKey(p.pixKey || '');
         setHolderName(p.holderName || data.memberName || '');
         setHolderCpf(p.holderCpf || '');
+        if (data.assessments.length === 0 && data.pendingDrafts.length === 0) {
+          setActiveTab('affiliate');
+        }
       }
     } catch {
       setErrorMsg('Erro de conexão ao carregar sua Área do Cliente.');
@@ -615,7 +618,9 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
           }`}
         >
           <Gift className="w-3.5 h-3.5" />
-          <span>Indique e Ganhe (50%)</span>
+          <span>
+            Indique e Ganhe ({Math.round((portalData.affiliate?.profile.commissionRate ?? 0.5) * 100)}%)
+          </span>
           {portalData.affiliate && portalData.affiliate.balances.availableBrl > 0 && (
             <span className="px-1.5 py-0.5 rounded bg-[#73AF04] text-white text-[10px] font-bold tabular-nums">
               {formatBrl(portalData.affiliate.balances.availableBrl)}
@@ -981,10 +986,14 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                 <div className="space-y-1.5">
                   <span className="text-xs font-semibold text-[#A3E635] inline-flex items-center gap-1.5">
                     <Gift className="w-4 h-4" />
-                    <span>Programa Oficial de Afiliados EmagreSLIM · 50% de Comissão</span>
+                    <span>
+                      Programa Oficial de Afiliados EmagreSLIM ·{' '}
+                      {Math.round((portalData.affiliate.profile.commissionRate ?? 0.5) * 100)}% de Comissão
+                    </span>
                   </span>
                   <h2 className="text-2xl sm:text-3xl font-serif font-semibold">
-                    Indique o EmagreSLIM e ganhe 50% de cada compra feita pelo seu link
+                    Indique o EmagreSLIM e ganhe{' '}
+                    {Math.round((portalData.affiliate.profile.commissionRate ?? 0.5) * 100)}% de cada compra feita pelo seu link
                   </h2>
                   <p className="text-xs sm:text-sm text-emerald-100/90 leading-relaxed max-w-2xl">
                     Compartilhe seu link exclusivo nas redes sociais ou no WhatsApp. Cada comissão fica em carência por <strong>10 dias</strong> (prazo de segurança da garantia legal de 7 dias) e depois fica liberada para saque via PIX <strong>sem valor mínimo</strong>.
@@ -1214,7 +1223,10 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                               {formatBrl(c.orderAmountBrl)}
                             </td>
                             <td className="py-2.5 pr-3 tabular-nums font-semibold text-[#03422A]">
-                              {formatBrl(c.commissionBrl)}
+                              {formatBrl(c.commissionBrl)}{' '}
+                              <span className="text-[10px] font-normal text-stone-500">
+                                ({Math.round((c.commissionRate ?? 0.5) * 100)}%)
+                              </span>
                             </td>
                             <td className="py-2.5 pr-3 tabular-nums text-stone-600">
                               {formatShortDate(c.availableAt)}

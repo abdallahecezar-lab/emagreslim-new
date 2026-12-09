@@ -11,17 +11,34 @@ import {
   FileText,
   Mail,
   MessageCircle,
+  PlayCircle,
   Search,
+  UserPlus,
   Users
 } from 'lucide-react';
 import { BARRIER_EXPLANATIONS } from '../shared/catalog';
 import type { AssessmentRecord, LeadRecord, LeadStage } from '../shared/types';
 import { exportAssessmentAnswersPdf } from '../utils/pdfExport';
 
+export interface ManualClientGrantPayload {
+  memberName: string;
+  email: string;
+  whatsapp: string;
+  includeChaFit21D: boolean;
+  isCourtesy: boolean;
+  paidAmountBrl?: number;
+  enableAffiliate: boolean;
+  commissionPercent?: number;
+  manualGrantNote?: string;
+  startQuestionnaireNow: boolean;
+}
+
 interface LeadsCrmViewProps {
   leads: LeadRecord[];
   assessments?: AssessmentRecord[];
   onOpenAssessment?: (assessmentId: string) => void;
+  onCreateManualClient?: (payload: ManualClientGrantPayload) => Promise<void>;
+  onGrantLeadAccess?: (lead: LeadRecord, isCourtesy: boolean) => Promise<void>;
 }
 
 const STAGE_LABELS: Record<LeadStage, { label: string; colorClass: string }> = {
@@ -79,12 +96,52 @@ function formatDateTimePt(iso: string): string {
 export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   leads,
   assessments = [],
-  onOpenAssessment
+  onOpenAssessment,
+  onCreateManualClient,
+  onGrantLeadAccess
 }) => {
   const [search, setSearch] = useState('');
   const [stageFilter, setStageFilter] = useState<'all' | LeadStage>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
+  const [showManualForm, setShowManualForm] = useState(false);
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualName, setManualName] = useState('');
+  const [manualEmail, setManualEmail] = useState('');
+  const [manualWhatsapp, setManualWhatsapp] = useState('');
+  const [manualMode, setManualMode] = useState<'courtesy' | 'manual_paid'>('courtesy');
+  const [manualPaidAmount, setManualPaidAmount] = useState('67.90');
+  const [manualIncludeChaFit, setManualIncludeChaFit] = useState(false);
+  const [manualEnableAffiliate, setManualEnableAffiliate] = useState(true);
+  const [manualCommissionPct, setManualCommissionPct] = useState('50');
+  const [manualNote, setManualNote] = useState('');
+
+  const handleSubmitManualClient = async (startQuestionnaireNow: boolean) => {
+    if (!onCreateManualClient) return;
+    if (!manualName.trim() || !manualEmail.trim()) return;
+    setManualBusy(true);
+    try {
+      await onCreateManualClient({
+        memberName: manualName.trim(),
+        email: manualEmail.trim(),
+        whatsapp: manualWhatsapp.trim(),
+        includeChaFit21D: manualIncludeChaFit,
+        isCourtesy: manualMode === 'courtesy',
+        paidAmountBrl: manualMode === 'courtesy' ? 0 : Number(manualPaidAmount || 67.9),
+        enableAffiliate: manualEnableAffiliate,
+        commissionPercent: Number(manualCommissionPct || 50),
+        manualGrantNote: manualNote.trim() || undefined,
+        startQuestionnaireNow
+      });
+      setManualName('');
+      setManualEmail('');
+      setManualWhatsapp('');
+      setManualNote('');
+      setShowManualForm(false);
+    } finally {
+      setManualBusy(false);
+    }
+  };
 
   const assessmentByEmail = useMemo(() => {
     const map = new Map<string, AssessmentRecord>();
@@ -189,16 +246,164 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={filteredLeads.length === 0}
-            className="px-4 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <Download className="w-4 h-4 shrink-0" />
-            <span>Exportar CSV (Excel)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onCreateManualClient && (
+              <button
+                type="button"
+                onClick={() => setShowManualForm(prev => !prev)}
+                className="px-4 py-2.5 rounded-lg bg-[#73AF04] hover:bg-[#5E9103] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              >
+                <UserPlus className="w-4 h-4 shrink-0" />
+                <span>{showManualForm ? 'Fechar Cadastro Manual' : 'Novo Cliente Manual / Cortesia'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={filteredLeads.length === 0}
+              className="px-4 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Exportar CSV (Excel)</span>
+            </button>
+          </div>
         </div>
+
+        {/* Painel de Cadastro Manual / Cortesia (WhatsApp ou Parceria Personal) */}
+        {showManualForm && onCreateManualClient && (
+          <div className="p-5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-serif font-semibold text-[#03422A]">
+                Acrescentar Cliente Manualmente (Atendimento WhatsApp / Cortesia / Parceria)
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Libera o acesso completo sem passar pelo Mercado Pago. Você pode preencher o questionário agora junto com o cliente no WhatsApp, e depois ele acessa tudo em <strong>/cliente</strong> usando apenas o e-mail abaixo.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-medium text-stone-700 mb-1">Nome completo *</label>
+                <input
+                  type="text"
+                  value={manualName}
+                  onChange={e => setManualName(e.target.value)}
+                  placeholder="Ex: Juliana Martins"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-stone-700 mb-1">E-mail (acesso em /cliente) *</label>
+                <input
+                  type="email"
+                  value={manualEmail}
+                  onChange={e => setManualEmail(e.target.value)}
+                  placeholder="cliente@email.com"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-stone-700 mb-1">WhatsApp com DDD</label>
+                <input
+                  type="text"
+                  value={manualWhatsapp}
+                  onChange={e => setManualWhatsapp(e.target.value)}
+                  placeholder="(11) 99999-9999"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <div>
+                <label className="block font-medium text-stone-700 mb-1">Tipo de liberação</label>
+                <select
+                  value={manualMode}
+                  onChange={e => setManualMode(e.target.value as 'courtesy' | 'manual_paid')}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                >
+                  <option value="courtesy">Cortesia / Parceria (R$ 0,00)</option>
+                  <option value="manual_paid">Pago Manual (PIX / Consulta)</option>
+                </select>
+              </div>
+              {manualMode === 'manual_paid' && (
+                <div>
+                  <label className="block font-medium text-stone-700 mb-1">Valor recebido (R$)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={manualPaidAmount}
+                    onChange={e => setManualPaidAmount(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block font-medium text-stone-700 mb-1">Comissão se virar afiliado (%)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={manualCommissionPct}
+                  onChange={e => setManualCommissionPct(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                />
+              </div>
+              <div className={manualMode === 'courtesy' ? 'sm:col-span-2' : ''}>
+                <label className="block font-medium text-stone-700 mb-1">Observação interna (opcional)</label>
+                <input
+                  type="text"
+                  value={manualNote}
+                  onChange={e => setManualNote(e.target.value)}
+                  placeholder="Ex: Aluno do Personal João · parceria inicial"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-5 text-xs text-stone-700">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={manualIncludeChaFit}
+                  onChange={e => setManualIncludeChaFit(e.target.checked)}
+                  className="rounded border-stone-300 text-[#03422A]"
+                />
+                <span>Incluir e-book CháFit 21D</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={manualEnableAffiliate}
+                  onChange={e => setManualEnableAffiliate(e.target.checked)}
+                  className="rounded border-stone-300 text-[#03422A]"
+                />
+                <span>Já ativar link de afiliado ({manualCommissionPct || 50}%) para este cliente</span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={manualBusy || !manualName.trim() || !manualEmail.trim()}
+                onClick={() => void handleSubmitManualClient(false)}
+                className="px-4 py-2.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-50 text-stone-800 text-xs font-semibold"
+              >
+                Apenas Liberar Acesso (preencher depois)
+              </button>
+              <button
+                type="button"
+                disabled={manualBusy || !manualName.trim() || !manualEmail.trim()}
+                onClick={() => void handleSubmitManualClient(true)}
+                className="px-5 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <PlayCircle className="w-4 h-4" />
+                <span>{manualBusy ? 'Liberando...' : 'Criar e Preencher Perguntas Agora'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Contadores */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -341,6 +546,18 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
 
                         <td className="py-3 px-3 text-right">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {onGrantLeadAccess && (
+                              <button
+                                type="button"
+                                onClick={() => void onGrantLeadAccess(lead, true)}
+                                title="Dar baixa como cortesia e abrir o questionário completo para preencher para este cliente"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#73AF04] hover:bg-[#5E9103] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <PlayCircle className="w-3.5 h-3.5" />
+                                <span>Liberar Dieta</span>
+                              </button>
+                            )}
+
                             <button
                               type="button"
                               onClick={() =>

@@ -54,6 +54,11 @@ interface MemberJourneyViewProps {
   onLoadPreset: (presetKey: string) => void;
   onCompleteFreeMapping: () => Promise<void>;
   onApproveCheckout: (includeChaFit21D: boolean, couponCode?: string) => Promise<void>;
+  onAdminManualGrant?: (options: {
+    includeChaFit21D: boolean;
+    isCourtesy: boolean;
+    enableAffiliate: boolean;
+  }) => Promise<void>;
   onPurchaseChaFitUpsell: (orderId: string, assessmentId?: string) => Promise<void>;
   onDownloadChaFitEbook: (orderId: string, assessmentId?: string) => Promise<void>;
   onVerifyEmail: () => Promise<void>;
@@ -89,6 +94,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
   onLoadPreset,
   onCompleteFreeMapping,
   onApproveCheckout,
+  onAdminManualGrant,
   onPurchaseChaFitUpsell,
   onDownloadChaFitEbook,
   onVerifyEmail,
@@ -177,6 +183,8 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
         <FreeResultOfferSection
           formData={formData}
           onApproveCheckout={onApproveCheckout}
+          onAdminManualGrant={onAdminManualGrant}
+          isAdminAuthenticated={isAdminAuthenticated}
           onTrackGtm={onTrackGtm}
           isSubmitting={isSubmitting}
         />

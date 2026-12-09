@@ -6,8 +6,10 @@ import {
   Gift,
   Plus,
   RotateCcw,
+  Save,
   Tag,
   Trash2,
+  UserPlus,
   Wallet,
   XCircle
 } from 'lucide-react';
@@ -58,6 +60,15 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
   const [code, setCode] = useState('');
   const [discountType, setDiscountType] = useState<'percent' | 'fixed'>('percent');
   const [discountValue, setDiscountValue] = useState('10');
+
+  // Formulário de Afiliado Manual
+  const [affName, setAffName] = useState('');
+  const [affEmail, setAffEmail] = useState('');
+  const [affWhatsapp, setAffWhatsapp] = useState('');
+  const [affCommissionPct, setAffCommissionPct] = useState('50');
+  const [affCustomCode, setAffCustomCode] = useState('');
+  const [affNotes, setAffNotes] = useState('');
+  const [rateDrafts, setRateDrafts] = useState<Record<string, string>>({});
   const [maxUses, setMaxUses] = useState('');
   const [expiresAt, setExpiresAt] = useState('');
   const [description, setDescription] = useState('');
@@ -227,6 +238,87 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
     }
   };
 
+  const handleCreateManualAffiliate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!affName.trim() || !affEmail.trim()) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/admin/affiliates', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({
+          memberName: affName.trim(),
+          email: affEmail.trim(),
+          whatsapp: affWhatsapp.trim(),
+          commissionPercent: Number(affCommissionPct || 50),
+          customReferralCode: affCustomCode.trim() || undefined,
+          notes: affNotes.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Erro ao cadastrar afiliado.' });
+        return;
+      }
+      setAffName('');
+      setAffEmail('');
+      setAffWhatsapp('');
+      setAffCommissionPct('50');
+      setAffCustomCode('');
+      setAffNotes('');
+      setFeedback({
+        type: 'ok',
+        text: `Afiliado ${data.affiliate.memberName} salvo (${Math.round(
+          (data.affiliate.commissionRate ?? 0.5) * 100
+        )}%)! Link: ${data.referralLink}`
+      });
+      await onRefreshAdminState();
+    } catch {
+      setFeedback({ type: 'error', text: 'Erro de conexão ao salvar afiliado.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpdateAffiliateRate = async (email: string, currentRate: number) => {
+    const raw = rateDrafts[email] ?? String(Math.round(currentRate * 100));
+    const pct = Number(raw);
+    if (!Number.isFinite(pct) || pct < 1 || pct > 90) {
+      setFeedback({ type: 'error', text: 'Informe uma comissão entre 1% e 90%.' });
+      return;
+    }
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/affiliates/${encodeURIComponent(email)}/rate`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({ commissionPercent: pct })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Erro ao atualizar comissão.' });
+        return;
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Comissão de ${data.affiliate.memberName} atualizada para ${pct}%!`
+      });
+      await onRefreshAdminState();
+    } catch {
+      setFeedback({ type: 'error', text: 'Erro de conexão ao atualizar comissão.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCopyPix = (id: string, pixKey: string) => {
     if (navigator.clipboard) {
       void navigator.clipboard.writeText(pixKey);
@@ -241,7 +333,7 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
     <section className="space-y-6">
       <div className="border-b border-stone-200 pb-4">
         <h2 className="text-2xl font-serif font-semibold text-stone-900">
-          Cupons, Afiliados (50%) & Garantia de 7 Dias
+          Cupons, Afiliados & Garantia de 7 Dias
         </h2>
         <p className="text-xs text-stone-500 mt-1">
           Gerencie cupons de desconto do Mercado Pago, comissões de 50% (carência de 10 dias · saque sem mínimo), pagamentos PIX e reembolsos CDC.
@@ -479,9 +571,238 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
         </div>
       )}
 
-      {/* SUB-ABA 2: AFILIADOS (50%) & SAQUES PIX */}
+      {/* SUB-ABA 2: AFILIADOS (COMISSÃO VARIÁVEL) & SAQUES PIX */}
       {subTab === 'affiliates' && (
         <div className="space-y-6">
+          {/* Cadastrar Afiliado / Parceiro Manualmente */}
+          <form
+            onSubmit={handleCreateManualAffiliate}
+            className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4"
+          >
+            <div className="space-y-1">
+              <h3 className="text-lg font-serif font-semibold text-stone-900 inline-flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-[#03422A]" />
+                <span>Cadastrar Afiliado / Parceiro Manualmente</span>
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Adicione personais, médicos, influenciadores ou clientes VIP com comissão personalizada (ex.: 50%, 60%, 70%). Depois basta eles entrarem em <strong>/cliente</strong> com o e-mail abaixo para pegar o link e acompanhar os ganhos.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">Nome do parceiro *</label>
+                <input
+                  type="text"
+                  required
+                  value={affName}
+                  onChange={e => setAffName(e.target.value)}
+                  placeholder="Ex: Personal João Henrique"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">E-mail (login em /cliente) *</label>
+                <input
+                  type="email"
+                  required
+                  value={affEmail}
+                  onChange={e => setAffEmail(e.target.value)}
+                  placeholder="parceiro@email.com"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">WhatsApp (opcional)</label>
+                <input
+                  type="text"
+                  value={affWhatsapp}
+                  onChange={e => setAffWhatsapp(e.target.value)}
+                  placeholder="(11) 99999-9999"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">Comissão (%) *</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    required
+                    value={affCommissionPct}
+                    onChange={e => setAffCommissionPct(e.target.value)}
+                    className="w-24 px-3 py-2 rounded-lg border border-stone-300 bg-white font-semibold tabular-nums"
+                  />
+                  {(['50', '60', '70'] as const).map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setAffCommissionPct(preset)}
+                      className={`px-2.5 py-2 rounded-lg border text-[11px] font-semibold transition-colors ${
+                        affCommissionPct === preset
+                          ? 'bg-[#03422A] text-white border-[#03422A]'
+                          : 'bg-[#F9F8F4] text-stone-700 border-stone-200 hover:bg-stone-100'
+                      }`}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">
+                  Código personalizado (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={affCustomCode}
+                  onChange={e => setAffCustomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))}
+                  placeholder="Ex: PERSONALJOAO (ou vazio p/ automático)"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white font-mono uppercase"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-stone-700 mb-1">Observação (opcional)</label>
+                <input
+                  type="text"
+                  value={affNotes}
+                  onChange={e => setAffNotes(e.target.value)}
+                  placeholder="Ex: Personal parceiro · acordo 70%"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-5 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{busy ? 'Salvando...' : 'Cadastrar Afiliado e Gerar Link'}</span>
+              </button>
+            </div>
+          </form>
+
+          {/* Diretório de Afiliados + Edição de % de Comissão */}
+          <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-lg font-serif font-semibold text-stone-900">
+                Afiliados Ativos e Taxa de Comissão ({affiliateList.length})
+              </h3>
+              <span className="text-xs text-stone-500">
+                Edite a % de qualquer afiliado (vale imediatamente para as próximas vendas)
+              </span>
+            </div>
+
+            {affiliateList.length === 0 ? (
+              <p className="text-xs text-stone-500">
+                Nenhum afiliado cadastrado ainda. Todo cliente pago ganha um link automaticamente, ou cadastre um parceiro manualmente acima.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-stone-200 text-stone-500">
+                      <th className="py-2 pr-3 font-semibold">Parceiro / Cliente</th>
+                      <th className="py-2 pr-3 font-semibold">Código e Link</th>
+                      <th className="py-2 pr-3 font-semibold">Vendas</th>
+                      <th className="py-2 font-semibold">Comissão (%)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {affiliateList.map(aff => {
+                      const currentRate = aff.commissionRate ?? 0.5;
+                      const currentPct = Math.round(currentRate * 100);
+                      const draftVal = rateDrafts[aff.email] ?? String(currentPct);
+                      const salesCount = commissions.filter(
+                        c => c.affiliateEmail.toLowerCase() === aff.email.toLowerCase()
+                      ).length;
+                      const refUrl = `${
+                        typeof window !== 'undefined' ? window.location.origin : 'https://www.emagreslim.com.br'
+                      }/?ref=${aff.referralCode}`;
+
+                      return (
+                        <tr key={aff.email}>
+                          <td className="py-3 pr-3">
+                            <p className="font-semibold text-stone-900">
+                              {aff.memberName}
+                              {aff.addedManually && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[#03422A] text-[10px] font-semibold">
+                                  Parceiro
+                                </span>
+                              )}
+                            </p>
+                            <p className="text-[11px] text-stone-500">{aff.email}</p>
+                            {aff.notes && (
+                              <p className="text-[11px] text-stone-400 italic">{aff.notes}</p>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-semibold text-[#03422A]">
+                                {aff.referralCode}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyPix(`link:${aff.email}`, refUrl)}
+                                className="px-2 py-1 rounded border border-stone-200 hover:bg-stone-50 text-[11px] text-stone-700 inline-flex items-center gap-1"
+                              >
+                                {copiedId === `link:${aff.email}` ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-emerald-700" />
+                                    <span>Copiado</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" />
+                                    <span>Copiar Link</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                          <td className="py-3 pr-3 tabular-nums text-stone-700 font-medium">
+                            {salesCount}
+                          </td>
+                          <td className="py-3">
+                            <div className="inline-flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={1}
+                                max={90}
+                                value={draftVal}
+                                onChange={e =>
+                                  setRateDrafts(prev => ({ ...prev, [aff.email]: e.target.value }))
+                                }
+                                className="w-16 px-2 py-1 rounded-lg border border-stone-300 bg-white font-semibold tabular-nums text-center"
+                              />
+                              <span className="text-stone-500 font-semibold">%</span>
+                              <button
+                                type="button"
+                                disabled={busy || Number(draftVal) === currentPct}
+                                onClick={() => void handleUpdateAffiliateRate(aff.email, currentRate)}
+                                className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-40 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                              >
+                                <Save className="w-3 h-3" />
+                                <span>Salvar</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           {/* Fila de Saques PIX */}
           <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
             <h3 className="text-lg font-serif font-semibold text-stone-900 inline-flex items-center gap-2">
@@ -576,10 +897,10 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
             )}
           </div>
 
-          {/* Extrato Geral de Comissões (50%) */}
+          {/* Extrato Geral de Comissões */}
           <div className="bg-white border border-stone-200 rounded-2xl p-6 space-y-4">
             <h3 className="text-lg font-serif font-semibold text-stone-900">
-              Extrato de Comissões 50% ({commissions.length}) · Afiliados Ativos ({affiliateList.length})
+              Extrato de Comissões ({commissions.length})
             </h3>
             {commissions.length === 0 ? (
               <p className="text-xs text-stone-500">
@@ -593,7 +914,7 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
                       <th className="py-2 pr-3 font-semibold">Afiliado</th>
                       <th className="py-2 pr-3 font-semibold">Comprador / Pedido</th>
                       <th className="py-2 pr-3 font-semibold">Venda</th>
-                      <th className="py-2 pr-3 font-semibold">Comissão (50%)</th>
+                      <th className="py-2 pr-3 font-semibold">Comissão</th>
                       <th className="py-2 pr-3 font-semibold">Liberação (10d)</th>
                       <th className="py-2 font-semibold">Status</th>
                     </tr>
@@ -617,7 +938,10 @@ export const AdminCouponsAffiliatesView: React.FC<AdminCouponsAffiliatesViewProp
                         </td>
                         <td className="py-2.5 pr-3 tabular-nums">{formatBrl(c.orderAmountBrl)}</td>
                         <td className="py-2.5 pr-3 tabular-nums font-semibold text-[#03422A]">
-                          {formatBrl(c.commissionBrl)}
+                          {formatBrl(c.commissionBrl)}{' '}
+                          <span className="text-[10px] font-normal text-stone-500">
+                            ({Math.round((c.commissionRate ?? 0.5) * 100)}%)
+                          </span>
                         </td>
                         <td className="py-2.5 pr-3 tabular-nums text-stone-600">
                           {formatDate(c.availableAt)}
