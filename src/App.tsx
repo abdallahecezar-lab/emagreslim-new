@@ -8,7 +8,7 @@ import { BlogPublicView } from './components/BlogPublicView';
 import { ClientPortalView } from './components/ClientPortalView';
 import { ClinicalQueueView } from './components/ClinicalQueueView';
 import { EmailGtmAuditView } from './components/EmailGtmAuditView';
-import { LeadsCrmView } from './components/LeadsCrmView';
+import { LeadsCrmView, type ManualClientGrantPayload } from './components/LeadsCrmView';
 import { MemberJourneyView, type JourneyStep } from './components/MemberJourneyView';
 import { TopBar, type AppTab } from './components/TopBar';
 import { PRESET_SCENARIOS } from './shared/catalog';
@@ -906,6 +906,95 @@ export default function App() {
     }
   };
 
+  const handleCreateManualClient = async (
+    payload: ManualClientGrantPayload & { formDataOverride?: AssessmentInput }
+  ) => {
+    if (!adminToken) return;
+    setIsSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/manual-client', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({
+          memberName: payload.memberName,
+          email: payload.email,
+          whatsapp: payload.whatsapp,
+          includeChaFit21D: payload.includeChaFit21D,
+          isCourtesy: payload.isCourtesy,
+          paidAmountBrl: payload.paidAmountBrl,
+          enableAffiliate: payload.enableAffiliate,
+          commissionPercent: payload.commissionPercent,
+          manualGrantNote: payload.manualGrantNote,
+          formData: payload.formDataOverride
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Não foi possível liberar o cliente manualmente.', 'error');
+        return;
+      }
+      if (data.state) applyAdminState(data.state);
+
+      if (payload.startQuestionnaireNow && data.draft) {
+        if (data.draft.formData) {
+          setFormData({ ...data.draft.formData, emailConfirmed: true });
+        }
+        setOrderId(data.orderId);
+        setIncludeChaFit21D(Boolean(data.draft.includeChaFit21D));
+        setPaidTotalBrl(typeof data.draft.totalAmountBrl === 'number' ? data.draft.totalAmountBrl : 0);
+        setIsEmailVerified(true);
+        setOwnEvaluation(null);
+        setPaidBlock(1);
+        setActiveTab('lead_journey');
+        setJourneyStep('paid_6_blocks');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        showToast(
+          `Acesso liberado (${data.orderId})! Preencha as perguntas para ${payload.memberName}.`
+        );
+      } else {
+        showToast(
+          `Cliente ${payload.memberName} liberado (${data.orderId})! Já pode acessar em /cliente.`
+        );
+      }
+    } catch {
+      showToast('Erro de conexão ao cadastrar cliente manual.', 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleAdminManualGrantFromOffer = async (options: {
+    includeChaFit21D: boolean;
+    isCourtesy: boolean;
+    enableAffiliate: boolean;
+  }) => {
+    await handleCreateManualClient({
+      memberName: formData.memberName || 'Cliente EmagreSLIM',
+      email: formData.email,
+      whatsapp: formData.whatsapp || '',
+      includeChaFit21D: options.includeChaFit21D,
+      isCourtesy: options.isCourtesy,
+      enableAffiliate: options.enableAffiliate,
+      startQuestionnaireNow: true,
+      formDataOverride: formData
+    });
+  };
+
+  const handleGrantLeadAccess = async (lead: LeadRecord, isCourtesy: boolean) => {
+    await handleCreateManualClient({
+      memberName: lead.memberName,
+      email: lead.email,
+      whatsapp: lead.whatsapp,
+      includeChaFit21D: false,
+      isCourtesy,
+      enableAffiliate: true,
+      startQuestionnaireNow: true
+    });
+  };
+
   const handleResetDemo = async () => {
     if (!adminToken) return;
     try {
@@ -1123,6 +1212,7 @@ export default function App() {
                 onLoadPreset={handleLoadPreset}
                 onCompleteFreeMapping={handleCompleteFreeMapping}
                 onApproveCheckout={handleApproveCheckout}
+                onAdminManualGrant={handleAdminManualGrantFromOffer}
                 onPurchaseChaFitUpsell={handlePurchaseChaFitUpsell}
                 onDownloadChaFitEbook={handleDownloadChaFitEbook}
                 onVerifyEmail={handleVerifyEmail}
@@ -1157,6 +1247,8 @@ export default function App() {
                   setSelectedReviewId(assessmentId);
                   setActiveTab('nutritionist_panel');
                 }}
+                onCreateManualClient={handleCreateManualClient}
+                onGrantLeadAccess={handleGrantLeadAccess}
               />
             )}
 
