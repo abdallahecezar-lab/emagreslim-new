@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AdminBlogView } from './components/AdminBlogView';
+import { AdminCouponsAffiliatesView } from './components/AdminCouponsAffiliatesView';
 import { AdminLoginView } from './components/AdminLoginView';
 import { ArchitectureSpecsView } from './components/ArchitectureSpecsView';
+import { BlogPublicView } from './components/BlogPublicView';
+import { ClientPortalView } from './components/ClientPortalView';
 import { ClinicalQueueView } from './components/ClinicalQueueView';
 import { EmailGtmAuditView } from './components/EmailGtmAuditView';
 import { LeadsCrmView } from './components/LeadsCrmView';
@@ -10,11 +14,17 @@ import { TopBar, type AppTab } from './components/TopBar';
 import { PRESET_SCENARIOS } from './shared/catalog';
 import { evaluateDataSanityLock } from './shared/clinicalEngine';
 import type {
+  AffiliateCommission,
+  AffiliatePayoutRequest,
+  AffiliateProfile,
   AssessmentInput,
   AssessmentRecord,
+  BlogPost,
+  CouponRecord,
   EmailOutboxItem,
   GtmAuditEvent,
-  LeadRecord
+  LeadRecord,
+  RefundRequestRecord
 } from './shared/types';
 import {
   createMetaEventId,
@@ -28,19 +38,51 @@ interface AdminServerState {
   emailOutbox: EmailOutboxItem[];
   gtmEvents: GtmAuditEvent[];
   leads?: LeadRecord[];
+  blogPosts?: BlogPost[];
+  coupons?: CouponRecord[];
+  affiliates?: Record<string, AffiliateProfile>;
+  commissions?: AffiliateCommission[];
+  payoutRequests?: AffiliatePayoutRequest[];
+  refundRequests?: RefundRequestRecord[];
 }
 
 const ADMIN_TOKEN_KEY = 'emagreslim_admin_token';
 const PENDING_DRAFT_KEY = 'emagreslim_pending_draft';
 const PENDING_EVALUATION_KEY = 'emagreslim_pending_evaluation';
 const PURCHASE_FIRED_PREFIX = 'emagreslim_purchase_fired_';
+const REFERRAL_CODE_KEY = 'emagreslim_ref_code';
+const REFERRAL_EXP_KEY = 'emagreslim_ref_exp';
+const REFERRAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function extractBlogSlug(pathname: string): string | null {
+  if (!pathname.startsWith('/blog/')) return null;
+  const raw = pathname.slice('/blog/'.length).replace(/\/+$/, '');
+  return raw ? decodeURIComponent(raw) : null;
+}
+
+function readValidReferralCode(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    const code = localStorage.getItem(REFERRAL_CODE_KEY);
+    const exp = Number(localStorage.getItem(REFERRAL_EXP_KEY) || '0');
+    if (!code) return undefined;
+    if (exp > 0 && Date.now() > exp) {
+      localStorage.removeItem(REFERRAL_CODE_KEY);
+      localStorage.removeItem(REFERRAL_EXP_KEY);
+      return undefined;
+    }
+    return code.trim().toUpperCase();
+  } catch {
+    return undefined;
+  }
+}
 
 function markPurchaseFiredOnce(key: string): boolean {
   if (typeof window === 'undefined') return true;
   const storageKey = `${PURCHASE_FIRED_PREFIX}${key}`;
   try {
-    if (sessionStorage.getItem(storageKey)) return false;
-    sessionStorage.setItem(storageKey, '1');
+    if (localStorage.getItem(storageKey)) return false;
+    localStorage.setItem(storageKey, String(Date.now()));
     return true;
   } catch {
     return true;
@@ -88,6 +130,15 @@ export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.location.pathname.startsWith('/admin') : false
   );
+  const [isClientRoute, setIsClientRoute] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.location.pathname.startsWith('/cliente') : false
+  );
+  const [isBlogRoute, setIsBlogRoute] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.location.pathname.startsWith('/blog') : false
+  );
+  const [blogSlug, setBlogSlug] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? extractBlogSlug(window.location.pathname) : null
+  );
   const [adminToken, setAdminToken] = useState<string | null>(() =>
     typeof window !== 'undefined' ? sessionStorage.getItem(ADMIN_TOKEN_KEY) : null
   );
@@ -113,6 +164,12 @@ export default function App() {
   const [emailOutbox, setEmailOutbox] = useState<EmailOutboxItem[]>([]);
   const [gtmEvents, setGtmEvents] = useState<GtmAuditEvent[]>([]);
   const [leads, setLeads] = useState<LeadRecord[]>([]);
+  const [blogPosts, setBlogPosts] = useState<BlogPost[]>([]);
+  const [coupons, setCoupons] = useState<CouponRecord[]>([]);
+  const [affiliates, setAffiliates] = useState<Record<string, AffiliateProfile>>({});
+  const [commissions, setCommissions] = useState<AffiliateCommission[]>([]);
+  const [payoutRequests, setPayoutRequests] = useState<AffiliatePayoutRequest[]>([]);
+  const [refundRequests, setRefundRequests] = useState<RefundRequestRecord[]>([]);
   const [selectedReviewId, setSelectedReviewId] = useState<string>('ASM-2026-0142');
   const [isLoadingState, setIsLoadingState] = useState(false);
   const [freeQuizSessionKey, setFreeQuizSessionKey] = useState(1);
@@ -130,6 +187,12 @@ export default function App() {
     setEmailOutbox(data.emailOutbox || []);
     setGtmEvents(data.gtmEvents || []);
     setLeads(data.leads || []);
+    if (Array.isArray(data.blogPosts)) setBlogPosts(data.blogPosts);
+    if (Array.isArray(data.coupons)) setCoupons(data.coupons);
+    if (data.affiliates) setAffiliates(data.affiliates);
+    if (Array.isArray(data.commissions)) setCommissions(data.commissions);
+    if (Array.isArray(data.payoutRequests)) setPayoutRequests(data.payoutRequests);
+    if (Array.isArray(data.refundRequests)) setRefundRequests(data.refundRequests);
   }, []);
 
   const fetchAdminState = useCallback(
@@ -163,6 +226,25 @@ export default function App() {
       fetchAdminState(adminToken);
     }
   }, [adminToken, fetchAdminState]);
+
+  // Captura código de indicação (?ref=CODIGO) com validade de 30 dias
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const refParam = params.get('ref');
+    if (refParam && /^[A-Za-z0-9_-]{4,32}$/.test(refParam.trim())) {
+      try {
+        localStorage.setItem(REFERRAL_CODE_KEY, refParam.trim().toUpperCase());
+        localStorage.setItem(REFERRAL_EXP_KEY, String(Date.now() + REFERRAL_TTL_MS));
+      } catch {
+        // Ignora se localStorage estiver bloqueado
+      }
+      params.delete('ref');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, []);
 
   // Verifica retorno do Mercado Pago na URL (?mp_status=... ou ?mp_upsell_status=...)
   useEffect(() => {
@@ -316,10 +398,14 @@ export default function App() {
       });
   }, [showToast]);
 
-  // Suporta botão Voltar/Avançar do navegador entre / e /admin
+  // Suporta botão Voltar/Avançar do navegador entre /, /blog, /cliente e /admin
   useEffect(() => {
     const onPopState = () => {
-      setIsAdminRoute(window.location.pathname.startsWith('/admin'));
+      const p = window.location.pathname;
+      setIsAdminRoute(p.startsWith('/admin'));
+      setIsClientRoute(p.startsWith('/cliente'));
+      setIsBlogRoute(p.startsWith('/blog'));
+      setBlogSlug(extractBlogSlug(p));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -338,6 +424,9 @@ export default function App() {
       window.history.pushState({}, '', path);
     }
     setIsAdminRoute(path.startsWith('/admin'));
+    setIsClientRoute(path.startsWith('/cliente'));
+    setIsBlogRoute(path.startsWith('/blog'));
+    setBlogSlug(extractBlogSlug(path));
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -352,6 +441,13 @@ export default function App() {
         a => a.status === 'awaiting_review' || a.status === 'awaiting_member_clarification'
       ).length,
     [assessments]
+  );
+
+  const pendingPayoutsAndRefundsCount = useMemo(
+    () =>
+      payoutRequests.filter(p => p.status === 'requested').length +
+      refundRequests.filter(r => r.status === 'requested').length,
+    [payoutRequests, refundRequests]
   );
 
   const handleTrackGtm = async (eventName: string, meta: Record<string, unknown> = {}) => {
@@ -385,10 +481,14 @@ export default function App() {
 
   const handleCompleteFreeMapping = async () => {
     const sanity = evaluateDataSanityLock({
+      memberName: formData.memberName,
+      whatsapp: formData.whatsapp,
       age: formData.age,
       heightCm: formData.heightCm,
       weightKg: formData.weightKg,
-      targetWeightKg: formData.targetWeightKg
+      targetWeightKg: formData.targetWeightKg,
+      waterIntakeLiters: formData.waterIntakeLiters,
+      exerciseMinutesPerWeek: formData.exerciseMinutesPerWeek
     });
     if (sanity.blocked) {
       showToast(sanity.message, 'error');
@@ -432,8 +532,7 @@ export default function App() {
         return;
       }
       pushDataLayerEvent('free_mapping_completed', {
-        event_id: leadEventId,
-        journey_type: formData.journeyType
+        event_id: leadEventId
       });
       setJourneyStep('free_result');
       showToast('Análise gratuita gerada! Você já pode baixar seu PDF.');
@@ -445,11 +544,12 @@ export default function App() {
     }
   };
 
-  const handleApproveCheckout = async (withChaFit21D: boolean) => {
+  const handleApproveCheckout = async (withChaFit21D: boolean, couponCode?: string) => {
     setIsSubmitting(true);
     const expectedTotal = withChaFit21D ? 95.8 : 67.9;
     const checkoutEventId = createMetaEventId('ic');
     const metaTracking = getMetaBrowserContext();
+    const affiliateCode = readValidReferralCode();
     pushDataLayerEvent('begin_checkout', {
       event_id: checkoutEventId,
       value: expectedTotal,
@@ -471,6 +571,8 @@ export default function App() {
           email: formData.email,
           memberName: formData.memberName,
           includeChaFit21D: withChaFit21D,
+          couponCode: couponCode?.trim() || undefined,
+          affiliateCode,
           formData,
           metaEventId: checkoutEventId,
           metaTracking
@@ -520,8 +622,10 @@ export default function App() {
 
   const handlePurchaseChaFitUpsell = async (targetOrderId: string, assessmentId?: string) => {
     setIsSubmitting(true);
+    const upsellCheckoutEventId = createMetaEventId('ic_upsell');
+    const metaTracking = getMetaBrowserContext();
     pushDataLayerEvent('begin_upsell_chafit', {
-      order_id: targetOrderId,
+      event_id: upsellCheckoutEventId,
       value: 27.9,
       currency: 'BRL'
     });
@@ -538,7 +642,12 @@ export default function App() {
       const res = await fetch('/api/checkout/upsell-chafit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderId: targetOrderId, assessmentId })
+        body: JSON.stringify({
+          orderId: targetOrderId,
+          assessmentId,
+          metaEventId: upsellCheckoutEventId,
+          metaTracking
+        })
       });
       const data = await res.json();
       if (!res.ok) {
@@ -640,9 +749,7 @@ export default function App() {
       }
       setOwnEvaluation(data.record);
       setJourneyStep('paid_deliverables');
-      pushDataLayerEvent('paid_assessment_submitted', {
-        assessment_id: data.record.id
-      });
+      pushDataLayerEvent('paid_assessment_submitted', {});
 
       if (data.record.engineResult.emergencyRedirect) {
         showToast('Sinal de urgência identificado: atendimento presencial imediato orientado.', 'error');
@@ -766,6 +873,39 @@ export default function App() {
     }
   };
 
+  const handleUpdatePatientInput = async (
+    assessmentId: string,
+    payload: Record<string, unknown>
+  ) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/assessments/${assessmentId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Erro ao salvar correção do cadastro.', 'error');
+        return;
+      }
+      if (data.state) applyAdminState(data.state);
+      if (ownEvaluation?.id === assessmentId && data.record) {
+        setOwnEvaluation(data.record);
+      }
+      if (data.record?.status === 'completed') {
+        showToast('Cadastro corrigido, plano recalculado e liberado por e-mail!');
+      } else {
+        showToast('Cadastro atualizado. O caso permanece na fila clínica para revisão.');
+      }
+    } catch {
+      showToast('Erro de rede ao atualizar dados do cadastro.', 'error');
+    }
+  };
+
   const handleResetDemo = async () => {
     if (!adminToken) return;
     try {
@@ -800,7 +940,18 @@ export default function App() {
         onSelectTab={setActiveTab}
         leadsCount={leads.length}
         pendingReviewsCount={pendingReviewsCount}
+        pendingPayoutsAndRefundsCount={pendingPayoutsAndRefundsCount}
         emailCount={emailOutbox.length}
+        isClientRoute={isClientRoute}
+        isBlogRoute={isBlogRoute}
+        onOpenBlog={() => {
+          setActiveTab('lead_journey');
+          navigateTo('/blog');
+        }}
+        onOpenClientPortal={() => {
+          setActiveTab('lead_journey');
+          navigateTo('/cliente');
+        }}
         isAdminAuthenticated={isAdminAuthenticated}
         onExitAdmin={() => {
           sessionStorage.removeItem(ADMIN_TOKEN_KEY);
@@ -854,6 +1005,95 @@ export default function App() {
               fetchAdminState(token);
             }}
             onBackHome={() => navigateTo('/')}
+          />
+        ) : isClientRoute && !isAdminRoute ? (
+          <ClientPortalView
+            onStartReassessment={({ email, memberName, whatsapp, lastAssessment, latestLead }) => {
+              const baseInput: AssessmentInput = lastAssessment?.input
+                ? { ...lastAssessment.input }
+                : {
+                    ...BLANK_ASSESSMENT_INPUT,
+                    memberName,
+                    email,
+                    whatsapp: whatsapp || latestLead?.whatsapp || '',
+                    sex: latestLead?.sex || 'feminino',
+                    age: latestLead?.age || 34,
+                    weightKg: latestLead?.weightKg || 78,
+                    heightCm: latestLead?.heightCm || 165,
+                    targetWeightKg: latestLead?.targetWeightKg || 68,
+                    freePrimaryBarrier: latestLead?.primaryBarrier || ''
+                  };
+
+              const prevWeight =
+                lastAssessment?.checkins?.[0]?.weightKg ??
+                lastAssessment?.input?.weightKg ??
+                latestLead?.weightKg;
+
+              setFormData({
+                ...baseInput,
+                journeyType: 'reassessment',
+                memberName: memberName || baseInput.memberName,
+                email: email || baseInput.email,
+                whatsapp: whatsapp || baseInput.whatsapp,
+                reassessmentFeedback: {
+                  previousWeightKg: prevWeight,
+                  adherenceScore: 3,
+                  satisfactionScore: 3,
+                  difficultyScore: 3,
+                  easiestMeal: '',
+                  easiestMealReasons: [],
+                  hardestMeal: '',
+                  hardestMealReasons: [],
+                  trainingChange: 'sem_mudanca',
+                  routineNotes: ''
+                }
+              });
+              setOwnEvaluation(null);
+              setPaidBlock(1);
+              setJourneyStep('free_result');
+              navigateTo('/');
+              showToast('Modo Reavaliação ativado! Após confirmar o novo ciclo, você responderá o questionário exclusivo de evolução.');
+            }}
+            onResumePendingOrder={draft => {
+              if (draft.formData) {
+                setFormData({ ...draft.formData, emailConfirmed: true });
+              }
+              setOrderId(draft.orderId);
+              setIncludeChaFit21D(draft.includeChaFit21D);
+              setPaidTotalBrl(draft.totalAmountBrl);
+              setIsEmailVerified(true);
+              setOwnEvaluation(null);
+              setPaidBlock(1);
+              setJourneyStep('paid_6_blocks');
+              navigateTo('/');
+              showToast(`Retomando avaliação do pedido ${draft.orderId}.`);
+            }}
+            onDownloadChaFitEbook={handleDownloadChaFitEbook}
+            onPurchaseChaFitUpsell={handlePurchaseChaFitUpsell}
+            onBackHome={() => {
+              setJourneyStep('home_landing');
+              navigateTo('/');
+            }}
+          />
+        ) : isBlogRoute && !isAdminRoute ? (
+          <BlogPublicView
+            activeSlug={blogSlug}
+            onSelectSlug={slug => navigateTo(slug ? `/blog/${encodeURIComponent(slug)}` : '/blog')}
+            onStartFreeAssessment={() => {
+              setActiveTab('lead_journey');
+              setFreeMappingStep(1);
+              setPaidBlock(1);
+              setOwnEvaluation(null);
+              setFormData({ ...BLANK_ASSESSMENT_INPUT });
+              setFreeQuizSessionKey(k => k + 1);
+              setJourneyStep('free_mapping');
+              pushDataLayerEvent('free_mapping_started');
+              navigateTo('/');
+            }}
+            onBackHome={() => {
+              setJourneyStep('home_landing');
+              navigateTo('/');
+            }}
           />
         ) : isLoadingState ? (
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-4">
@@ -910,7 +1150,14 @@ export default function App() {
             )}
 
             {isAdminAuthenticated && activeTab === 'leads_crm' && (
-              <LeadsCrmView leads={leads} />
+              <LeadsCrmView
+                leads={leads}
+                assessments={assessments}
+                onOpenAssessment={assessmentId => {
+                  setSelectedReviewId(assessmentId);
+                  setActiveTab('nutritionist_panel');
+                }}
+              />
             )}
 
             {isAdminAuthenticated && activeTab === 'nutritionist_panel' && (
@@ -921,6 +1168,31 @@ export default function App() {
                 nowTick={nowTick}
                 onSendClarification={handleSendClarification}
                 onApproveAndRelease={handleApproveAndRelease}
+                onUpdatePatientInput={handleUpdatePatientInput}
+              />
+            )}
+
+            {isAdminAuthenticated && activeTab === 'blog_cms' && adminToken && (
+              <AdminBlogView
+                posts={blogPosts}
+                adminToken={adminToken}
+                onPostsUpdated={updatedPosts => setBlogPosts(updatedPosts)}
+                onOpenPublicBlog={slug => {
+                  setActiveTab('lead_journey');
+                  navigateTo(slug ? `/blog/${encodeURIComponent(slug)}` : '/blog');
+                }}
+              />
+            )}
+
+            {isAdminAuthenticated && activeTab === 'coupons_affiliates' && adminToken && (
+              <AdminCouponsAffiliatesView
+                adminToken={adminToken}
+                coupons={coupons}
+                affiliates={affiliates}
+                commissions={commissions}
+                payoutRequests={payoutRequests}
+                refundRequests={refundRequests}
+                onRefreshAdminState={() => fetchAdminState(adminToken)}
               />
             )}
 
@@ -941,6 +1213,20 @@ export default function App() {
           </div>
           <div className="flex flex-wrap items-center gap-4">
             <span>Referências: Mifflin-St Jeor (1990) · DRI (2023) · NICE NG246 · TACO 4ª ed. · IBGE POF</span>
+            <button
+              type="button"
+              onClick={() => navigateTo('/blog')}
+              className="text-stone-500 hover:text-[#03422A] underline underline-offset-2 font-medium"
+            >
+              Blog
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo('/cliente')}
+              className="text-stone-500 hover:text-[#03422A] underline underline-offset-2 font-medium"
+            >
+              Área do Cliente
+            </button>
             <button
               type="button"
               onClick={() => navigateTo('/admin')}
