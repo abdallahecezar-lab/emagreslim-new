@@ -43,6 +43,8 @@ export interface OrderDraft {
   eventSourceUrl?: string;
   metaPurchaseSent?: boolean;
   metaUpsellSent?: boolean;
+  isManualGrant?: boolean;
+  manualGrantNote?: string;
   formData?: AssessmentInput;
   updatedAt: string;
 }

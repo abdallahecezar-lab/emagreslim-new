@@ -204,37 +204,79 @@ function buildDiscountedCheckoutItems(
 function ensureAffiliateProfile(
   state: StoreState,
   email: string,
-  memberName: string
+  memberName: string,
+  options?: {
+    whatsapp?: string;
+    commissionRate?: number;
+    customReferralCode?: string;
+    addedManually?: boolean;
+    notes?: string;
+  }
 ): AffiliateProfile {
   const emailNorm = email.trim().toLowerCase();
   if (!state.affiliates) state.affiliates = {};
   const existing = state.affiliates[emailNorm];
+  const normalizedRate =
+    typeof options?.commissionRate === 'number' &&
+    Number.isFinite(options.commissionRate) &&
+    options.commissionRate >= 0.01 &&
+    options.commissionRate <= 0.9
+      ? Number(options.commissionRate.toFixed(4))
+      : undefined;
+
   if (existing) {
+    let touched = false;
     if ((!existing.memberName || existing.memberName === 'Membro') && memberName.trim()) {
       existing.memberName = memberName.trim();
-      existing.updatedAt = new Date().toISOString();
+      touched = true;
     }
+    if (options?.whatsapp && options.whatsapp.trim()) {
+      existing.whatsapp = options.whatsapp.trim();
+      touched = true;
+    }
+    if (typeof normalizedRate === 'number') {
+      existing.commissionRate = normalizedRate;
+      touched = true;
+    }
+    if (typeof options?.notes === 'string') {
+      existing.notes = options.notes.trim() || undefined;
+      touched = true;
+    }
+    if (touched) existing.updatedAt = new Date().toISOString();
     return existing;
   }
 
   const existingCodes = new Set(
     Object.values(state.affiliates).map(a => a.referralCode.toUpperCase())
   );
-  const firstWord = (memberName || 'SLIM')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z]/g, '')
-    .toUpperCase()
-    .slice(0, 4);
-  const prefix = firstWord.length >= 3 ? firstWord : 'SLIM';
 
   let code = '';
-  for (let i = 0; i < 12; i++) {
-    const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
-    const candidate = `${prefix}${rand}`;
-    if (!existingCodes.has(candidate)) {
-      code = candidate;
-      break;
+  const customClean = (options?.customReferralCode || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .toUpperCase()
+    .slice(0, 24);
+  if (customClean.length >= 4 && !existingCodes.has(customClean)) {
+    code = customClean;
+  }
+
+  if (!code) {
+    const firstWord = (memberName || 'SLIM')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-zA-Z]/g, '')
+      .toUpperCase()
+      .slice(0, 4);
+    const prefix = firstWord.length >= 3 ? firstWord : 'SLIM';
+
+    for (let i = 0; i < 12; i++) {
+      const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const candidate = `${prefix}${rand}`;
+      if (!existingCodes.has(candidate)) {
+        code = candidate;
+        break;
+      }
     }
   }
   if (!code) {
@@ -246,6 +288,10 @@ function ensureAffiliateProfile(
     email: emailNorm,
     memberName: memberName.trim() || 'Membro EmagreSLIM',
     referralCode: code,
+    whatsapp: options?.whatsapp?.trim() || undefined,
+    commissionRate: normalizedRate ?? AFFILIATE_COMMISSION_RATE,
+    addedManually: options?.addedManually ? true : undefined,
+    notes: options?.notes?.trim() || undefined,
     createdAt: nowIso,
     updatedAt: nowIso
   };
@@ -271,6 +317,11 @@ function refreshMaturedCommissions(state: StoreState): boolean {
 
 function collectAffiliateWhatsappSet(state: StoreState, affiliateEmailNorm: string): Set<string> {
   const phones = new Set<string>();
+  const affProfile = state.affiliates?.[affiliateEmailNorm];
+  if (affProfile?.whatsapp) {
+    const d = normalizeWhatsappDigits(affProfile.whatsapp);
+    if (d) phones.add(d);
+  }
   for (const lead of state.leads || []) {
     if (lead.email.trim().toLowerCase() === affiliateEmailNorm) {
       const d = normalizeWhatsappDigits(lead.whatsapp);
@@ -340,6 +391,14 @@ function recordAffiliateCommission(
     }
   }
 
+  const appliedRate =
+    typeof affiliate.commissionRate === 'number' &&
+    Number.isFinite(affiliate.commissionRate) &&
+    affiliate.commissionRate >= 0.01 &&
+    affiliate.commissionRate <= 0.9
+      ? affiliate.commissionRate
+      : AFFILIATE_COMMISSION_RATE;
+
   const now = Date.now();
   const commission: AffiliateCommission = {
     id: `COM-${now}-${Math.floor(100 + Math.random() * 899)}`,
@@ -349,8 +408,8 @@ function recordAffiliateCommission(
     buyerName: params.buyerName.trim() || 'Cliente EmagreSLIM',
     buyerEmail: buyerEmailNorm,
     orderAmountBrl: Number(params.paidAmountBrl.toFixed(2)),
-    commissionRate: AFFILIATE_COMMISSION_RATE,
-    commissionBrl: Number((params.paidAmountBrl * AFFILIATE_COMMISSION_RATE).toFixed(2)),
+    commissionRate: appliedRate,
+    commissionBrl: Number((params.paidAmountBrl * appliedRate).toFixed(2)),
     status: 'pending_hold',
     createdAt: new Date(now).toISOString(),
     availableAt: new Date(now + AFFILIATE_HOLD_DAYS * 86400 * 1000).toISOString()
@@ -3024,10 +3083,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const matchedDraft = Object.values(state.drafts || {}).find(
       d => d.email.trim().toLowerCase() === emailNorm
     );
+    const matchedAffiliate = state.affiliates?.[emailNorm];
 
-    const hasAccount = Boolean(matchedLead || matchedAssessment || matchedDraft);
+    const hasAccount = Boolean(matchedLead || matchedAssessment || matchedDraft || matchedAffiliate);
     const genericMsg =
-      'Se este e-mail possuir avaliação ou plano cadastrado no EmagreSLIM, enviamos um código de 6 dígitos para sua caixa de entrada.';
+      'Se este e-mail possuir avaliação, plano ou cadastro de parceiro no EmagreSLIM, enviamos um código de 6 dígitos para sua caixa de entrada.';
 
     if (!hasAccount) {
       res.json({ ok: true, message: genericMsg });
@@ -3051,7 +3111,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     };
 
     const memberName =
-      matchedAssessment?.memberName || matchedDraft?.memberName || matchedLead?.memberName || 'Membro';
+      matchedAssessment?.memberName ||
+      matchedDraft?.memberName ||
+      matchedLead?.memberName ||
+      matchedAffiliate?.memberName ||
+      'Membro';
 
     const otpHtml = `
       <div style="margin: 20px 0; padding: 20px; background: #F9F8F4; border: 1px solid #d6d3d1; border-radius: 10px; text-align: center;">
@@ -3167,10 +3231,12 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       assessments.some(a => Boolean(a.includeChaFit21D)) ||
       approvedDrafts.some(d => Boolean(d.includeChaFit21D));
 
+    const existingAffiliate = state.affiliates?.[verifiedEmail];
     const memberName =
       assessments[0]?.memberName ||
       pendingDrafts[0]?.formData?.memberName ||
       latestLead?.memberName ||
+      existingAffiliate?.memberName ||
       'Membro EmagreSLIM';
 
     const hasApprovedPurchase = assessments.length > 0 || approvedDrafts.length > 0;
@@ -3188,8 +3254,8 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       payoutRequests: AffiliatePayoutRequest[];
     } | null = null;
 
-    if (hasApprovedPurchase) {
-      const existed = Boolean(state.affiliates?.[verifiedEmail]);
+    if (hasApprovedPurchase || Boolean(existingAffiliate)) {
+      const existed = Boolean(existingAffiliate);
       const profile = ensureAffiliateProfile(state, verifiedEmail, memberName);
       if (!existed) storeDirty = true;
 
@@ -3269,7 +3335,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           alreadyRequested: activeRefundOrders.has(item.orderId)
         };
       })
-      .filter(item => item.withinWindow && !item.alreadyRequested);
+      .filter(item => item.amountBrl > 0 && item.withinWindow && !item.alreadyRequested);
 
     if (storeDirty) {
       await saveStore(state);
@@ -3843,6 +3909,260 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     res.json({
       ok: true,
       refund,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
+  });
+
+  // =========================================================================
+  // ADMIN — CADASTRO MANUAL / LIBERAÇÃO CORTESIA (SEM PASSAR PELO MERCADO PAGO)
+  // =========================================================================
+  app.post('/api/admin/manual-client', requireAdmin, async (req, res) => {
+    const body = req.body || {};
+    const memberName = typeof body.memberName === 'string' ? body.memberName.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const whatsapp = typeof body.whatsapp === 'string' ? body.whatsapp.trim() : '';
+    const includeChaFit21D = Boolean(body.includeChaFit21D);
+    const isCourtesy = body.isCourtesy !== false;
+    const enableAffiliate = body.enableAffiliate !== false;
+    const manualGrantNote =
+      typeof body.manualGrantNote === 'string' ? body.manualGrantNote.trim().slice(0, 240) : '';
+    const customCommissionPct =
+      typeof body.commissionPercent === 'number' && Number.isFinite(body.commissionPercent)
+        ? Math.min(90, Math.max(1, Math.round(body.commissionPercent)))
+        : undefined;
+
+    if (memberName.length < 2) {
+      res.status(400).json({ error: 'Informe o nome completo do cliente.' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Informe um endereço de e-mail válido.' });
+      return;
+    }
+
+    const totalAmountBrl = isCourtesy
+      ? 0
+      : typeof body.paidAmountBrl === 'number' &&
+          Number.isFinite(body.paidAmountBrl) &&
+          body.paidAmountBrl >= 0
+        ? Number(body.paidAmountBrl.toFixed(2))
+        : computeOrderTotalBrl(includeChaFit21D);
+
+    const state = await loadStore();
+    if (!state.drafts) state.drafts = {};
+    if (!state.leads) state.leads = [];
+
+    const existingLead = state.leads.find(l => l.email.trim().toLowerCase() === email);
+    const nowIso = new Date().toISOString();
+    const orderId = `ORD-MAN-${Date.now().toString().slice(-6)}-${crypto
+      .randomBytes(2)
+      .toString('hex')
+      .toUpperCase()}`;
+
+    const mergedFormData: AssessmentInput = {
+      ...PRESET_SCENARIOS.preset_a_eligible.data,
+      goalDescription: '',
+      deadlineEvent: '',
+      recentWeightChange: 'estavel',
+      healthConditions: ['nenhuma'],
+      pregnantOrBreastfeeding: false,
+      bariatricHistory: false,
+      fluidRestriction: false,
+      emergencySymptoms: false,
+      medications: '',
+      unknownMedicationDose: false,
+      allergies: '',
+      allergySeverityUnknown: false,
+      intolerances: '',
+      dietaryPreference: 'onivoro',
+      shiftWorker: false,
+      hasFridge: true,
+      hasMicrowave: true,
+      budgetPriority: false,
+      preferredMealCount: 4,
+      hungerPeakTime: 'tarde_noite',
+      hungerCauseContext: '',
+      lossOfControlFrequency: 'nunca_raramente',
+      purgingOrCompensation: false,
+      weekendChanges: '',
+      keepFoods: '',
+      avoidFoods: '',
+      previousAttempts: '',
+      whatWouldMakeHard: '',
+      firstWeekChange: '',
+      ...(existingLead
+        ? {
+            sex: existingLead.sex,
+            age: existingLead.age || 34,
+            weightKg: existingLead.weightKg || 78,
+            heightCm: existingLead.heightCm || 165,
+            targetWeightKg: existingLead.targetWeightKg || 68,
+            freePrimaryBarrier: existingLead.primaryBarrier || '',
+            whatsapp: whatsapp || existingLead.whatsapp || ''
+          }
+        : {}),
+      ...(body.formData && typeof body.formData === 'object' ? body.formData : {}),
+      memberName,
+      email,
+      whatsapp: whatsapp || body.formData?.whatsapp || existingLead?.whatsapp || '',
+      emailConfirmed: true
+    };
+
+    const draft: OrderDraft = {
+      orderId,
+      email,
+      memberName,
+      emailConfirmed: true,
+      paymentStatus: 'approved',
+      includeChaFit21D,
+      totalAmountBrl,
+      paidAt: nowIso,
+      isManualGrant: true,
+      manualGrantNote:
+        manualGrantNote || (isCourtesy ? 'Liberação Cortesia / Parceria (Admin)' : 'Pago Manual (Admin)'),
+      formData: mergedFormData,
+      updatedAt: nowIso
+    };
+    state.drafts[orderId] = draft;
+
+    upsertLeadRecord(state.leads, {
+      memberName,
+      email,
+      whatsapp: mergedFormData.whatsapp,
+      sex: mergedFormData.sex,
+      age: mergedFormData.age,
+      weightKg: mergedFormData.weightKg,
+      heightCm: mergedFormData.heightCm,
+      targetWeightKg: mergedFormData.targetWeightKg,
+      primaryBarrier: mergedFormData.freePrimaryBarrier || existingLead?.primaryBarrier || '',
+      stage: includeChaFit21D ? 'cliente_com_chafit' : 'cliente_pago',
+      orderId,
+      totalAmountBrl
+    });
+
+    if (enableAffiliate) {
+      ensureAffiliateProfile(state, email, memberName, {
+        whatsapp: mergedFormData.whatsapp,
+        commissionRate: customCommissionPct ? customCommissionPct / 100 : undefined
+      });
+    }
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      orderId,
+      draft,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
+  });
+
+  // =========================================================================
+  // ADMIN — CADASTRAR AFILIADO MANUALMENTE E EDITAR % DE COMISSÃO
+  // =========================================================================
+  app.post('/api/admin/affiliates', requireAdmin, async (req, res) => {
+    const body = req.body || {};
+    const memberName = typeof body.memberName === 'string' ? body.memberName.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const whatsapp = typeof body.whatsapp === 'string' ? body.whatsapp.trim() : '';
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 240) : '';
+    const customReferralCode =
+      typeof body.customReferralCode === 'string' ? body.customReferralCode.trim() : '';
+    const commissionPercent = Number(body.commissionPercent ?? 50);
+
+    if (memberName.length < 2) {
+      res.status(400).json({ error: 'Informe o nome completo do afiliado/parceiro.' });
+      return;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Informe um endereço de e-mail válido.' });
+      return;
+    }
+    if (!Number.isFinite(commissionPercent) || commissionPercent < 1 || commissionPercent > 90) {
+      res.status(400).json({ error: 'A comissão deve ficar entre 1% e 90%.' });
+      return;
+    }
+
+    const state = await loadStore();
+    if (!state.affiliates) state.affiliates = {};
+
+    if (customReferralCode) {
+      const cleanCode = customReferralCode
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .toUpperCase()
+        .slice(0, 24);
+      if (cleanCode.length < 4) {
+        res.status(400).json({ error: 'O código personalizado deve ter pelo menos 4 caracteres.' });
+        return;
+      }
+      const conflict = Object.values(state.affiliates).find(
+        a => a.referralCode.toUpperCase() === cleanCode && a.email.toLowerCase() !== email
+      );
+      if (conflict) {
+        res.status(409).json({ error: `O código "${cleanCode}" já está em uso por outro afiliado.` });
+        return;
+      }
+    }
+
+    const profile = ensureAffiliateProfile(state, email, memberName, {
+      whatsapp,
+      commissionRate: commissionPercent / 100,
+      customReferralCode,
+      addedManually: true,
+      notes
+    });
+
+    // Se já existia e o admin informou um novo código personalizado válido, atualiza
+    if (customReferralCode) {
+      const cleanCode = customReferralCode
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .toUpperCase()
+        .slice(0, 24);
+      if (cleanCode.length >= 4) {
+        profile.referralCode = cleanCode;
+        profile.updatedAt = new Date().toISOString();
+      }
+    }
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      affiliate: profile,
+      referralLink: `${resolvePublicBaseUrl(req)}/?ref=${profile.referralCode}`,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
+  });
+
+  app.put('/api/admin/affiliates/:email/rate', requireAdmin, async (req, res) => {
+    const emailNorm = decodeURIComponent(req.params.email || '').trim().toLowerCase();
+    const commissionPercent = Number(req.body?.commissionPercent);
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 240) : undefined;
+
+    if (!Number.isFinite(commissionPercent) || commissionPercent < 1 || commissionPercent > 90) {
+      res.status(400).json({ error: 'Informe uma comissão válida entre 1% e 90%.' });
+      return;
+    }
+
+    const state = await loadStore();
+    const profile = state.affiliates?.[emailNorm];
+    if (!profile) {
+      res.status(404).json({ error: 'Afiliado não encontrado.' });
+      return;
+    }
+
+    profile.commissionRate = Number((commissionPercent / 100).toFixed(4));
+    if (typeof notes === 'string') {
+      profile.notes = notes || undefined;
+    }
+    profile.updatedAt = new Date().toISOString();
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      affiliate: profile,
       state: { ...state, leads: buildSyncedLeads(state) }
     });
   });
