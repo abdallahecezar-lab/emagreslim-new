@@ -10,23 +10,34 @@ import {
   FreeMappingSchema,
   ManualApprovalInputSchema,
   PaidAssessmentInputSchema,
-  runEmagreSlimEngineV06
+  runEmagreSlimEngineV06,
+  UNUSUAL_DATA_LOCK_MESSAGE
 } from '../shared/clinicalEngine.js';
 import { buildRichMealSheets } from '../shared/mealBuilder.js';
 import type {
+  AffiliateCommission,
+  AffiliatePayoutRequest,
+  AffiliateProfile,
   AssessmentInput,
   AssessmentRecord,
+  BlogPost,
+  CouponRecord,
   EmailOutboxItem,
   EmailTemplateKey,
   GtmAuditEvent,
   LeadRecord,
-  LeadStage
+  LeadStage,
+  PixKeyType,
+  RefundRequestRecord
 } from '../shared/types.js';
 import {
+  claimConversionEventId,
   createInitialState,
   getDatabaseUrl,
   loadStore,
   saveStore,
+  updateConversionEventStatus,
+  type OrderDraft,
   type StoreState
 } from './store.js';
 
@@ -34,9 +45,384 @@ const PLAN_PRICE_BRL = 67.9;
 const CHAFIT_PRICE_BRL = 27.9;
 const CHAFIT_DOWNLOAD_URL = '/ebooks/EmagreSLIM_ChaFit_21D.pdf';
 const CHAFIT_FILE_NAME = 'EmagreSLIM_ChaFit_21D.pdf';
+const AFFILIATE_COMMISSION_RATE = 0.5;
+const AFFILIATE_HOLD_DAYS = 10;
+const REFUND_GUARANTEE_DAYS = 7;
 
 function computeOrderTotalBrl(includeChaFit21D: boolean): number {
   return includeChaFit21D ? Number((PLAN_PRICE_BRL + CHAFIT_PRICE_BRL).toFixed(2)) : PLAN_PRICE_BRL;
+}
+
+function slugifyBlogTitle(title: string): string {
+  const normalized = title
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72);
+  return normalized || `artigo-${Date.now()}`;
+}
+
+function normalizeWhatsappDigits(raw?: string): string {
+  if (!raw) return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length < 10) return '';
+  return digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+}
+
+function validateCouponCode(
+  state: StoreState,
+  rawCode: string | undefined,
+  includeChaFit21D: boolean
+): {
+  valid: boolean;
+  coupon?: CouponRecord;
+  baseTotalBrl: number;
+  discountAmountBrl: number;
+  finalTotalBrl: number;
+  reason?: string;
+} {
+  const baseTotalBrl = computeOrderTotalBrl(includeChaFit21D);
+  const code = (rawCode || '').trim().toUpperCase();
+  if (!code) {
+    return {
+      valid: false,
+      baseTotalBrl,
+      discountAmountBrl: 0,
+      finalTotalBrl: baseTotalBrl,
+      reason: 'Informe um código de cupom.'
+    };
+  }
+  const coupon = (state.coupons || []).find(c => c.code.trim().toUpperCase() === code);
+  if (!coupon) {
+    return {
+      valid: false,
+      baseTotalBrl,
+      discountAmountBrl: 0,
+      finalTotalBrl: baseTotalBrl,
+      reason: 'Cupom não encontrado. Verifique o código digitado.'
+    };
+  }
+  if (!coupon.active) {
+    return {
+      valid: false,
+      baseTotalBrl,
+      discountAmountBrl: 0,
+      finalTotalBrl: baseTotalBrl,
+      reason: 'Este cupom não está ativo no momento.'
+    };
+  }
+  if (coupon.expiresAt) {
+    const expMs = Date.parse(coupon.expiresAt);
+    if (Number.isFinite(expMs) && expMs < Date.now()) {
+      return {
+        valid: false,
+        baseTotalBrl,
+        discountAmountBrl: 0,
+        finalTotalBrl: baseTotalBrl,
+        reason: 'Este cupom já expirou.'
+      };
+    }
+  }
+  if (typeof coupon.maxUses === 'number' && coupon.maxUses > 0 && coupon.usesCount >= coupon.maxUses) {
+    return {
+      valid: false,
+      baseTotalBrl,
+      discountAmountBrl: 0,
+      finalTotalBrl: baseTotalBrl,
+      reason: 'Este cupom atingiu o limite máximo de utilizações.'
+    };
+  }
+
+  let rawDiscount =
+    coupon.discountType === 'percent'
+      ? baseTotalBrl * (coupon.discountValue / 100)
+      : coupon.discountValue;
+
+  const minFinal = includeChaFit21D ? 2.0 : 1.0;
+  const maxDiscount = Math.max(0, baseTotalBrl - minFinal);
+  rawDiscount = Math.min(Math.max(0, rawDiscount), maxDiscount);
+  const discountAmountBrl = Number(rawDiscount.toFixed(2));
+  const finalTotalBrl = Number((baseTotalBrl - discountAmountBrl).toFixed(2));
+
+  return {
+    valid: true,
+    coupon,
+    baseTotalBrl,
+    discountAmountBrl,
+    finalTotalBrl
+  };
+}
+
+function buildDiscountedCheckoutItems(
+  includeChaFit21D: boolean,
+  discountAmountBrl: number,
+  couponCode?: string
+): Array<{
+  id: string;
+  title: string;
+  quantity: number;
+  currency_id: string;
+  unit_price: number;
+}> {
+  let planPrice = PLAN_PRICE_BRL;
+  let chafitPrice = CHAFIT_PRICE_BRL;
+
+  if (discountAmountBrl > 0) {
+    const planDiscount = Math.min(discountAmountBrl, Number((PLAN_PRICE_BRL - 1.0).toFixed(2)));
+    planPrice = Number((PLAN_PRICE_BRL - planDiscount).toFixed(2));
+    const remainingDiscount = Number((discountAmountBrl - planDiscount).toFixed(2));
+    if (includeChaFit21D && remainingDiscount > 0) {
+      chafitPrice = Number(Math.max(1.0, CHAFIT_PRICE_BRL - remainingDiscount).toFixed(2));
+    }
+  }
+
+  const suffix = couponCode && discountAmountBrl > 0 ? ` (Cupom ${couponCode})` : '';
+  const items = [
+    {
+      id: 'emagreslim-avaliacao-completa',
+      title: `EmagreSLIM — Avaliação Nutricional Completa & Plano Personalizado${suffix}`,
+      quantity: 1,
+      currency_id: 'BRL',
+      unit_price: planPrice
+    }
+  ];
+
+  if (includeChaFit21D) {
+    items.push({
+      id: 'emagreslim-chafit-21d',
+      title: 'CháFit 21D — Guia Digital de Chás e Hábitos para Sua Rotina (PDF)',
+      quantity: 1,
+      currency_id: 'BRL',
+      unit_price: chafitPrice
+    });
+  }
+  return items;
+}
+
+function ensureAffiliateProfile(
+  state: StoreState,
+  email: string,
+  memberName: string
+): AffiliateProfile {
+  const emailNorm = email.trim().toLowerCase();
+  if (!state.affiliates) state.affiliates = {};
+  const existing = state.affiliates[emailNorm];
+  if (existing) {
+    if ((!existing.memberName || existing.memberName === 'Membro') && memberName.trim()) {
+      existing.memberName = memberName.trim();
+      existing.updatedAt = new Date().toISOString();
+    }
+    return existing;
+  }
+
+  const existingCodes = new Set(
+    Object.values(state.affiliates).map(a => a.referralCode.toUpperCase())
+  );
+  const firstWord = (memberName || 'SLIM')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z]/g, '')
+    .toUpperCase()
+    .slice(0, 4);
+  const prefix = firstWord.length >= 3 ? firstWord : 'SLIM';
+
+  let code = '';
+  for (let i = 0; i < 12; i++) {
+    const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+    const candidate = `${prefix}${rand}`;
+    if (!existingCodes.has(candidate)) {
+      code = candidate;
+      break;
+    }
+  }
+  if (!code) {
+    code = `SLIM${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  }
+
+  const nowIso = new Date().toISOString();
+  const profile: AffiliateProfile = {
+    email: emailNorm,
+    memberName: memberName.trim() || 'Membro EmagreSLIM',
+    referralCode: code,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  state.affiliates[emailNorm] = profile;
+  return profile;
+}
+
+function refreshMaturedCommissions(state: StoreState): boolean {
+  if (!state.commissions) state.commissions = [];
+  const nowMs = Date.now();
+  let changed = false;
+  for (const c of state.commissions) {
+    if (c.status === 'pending_hold') {
+      const availMs = Date.parse(c.availableAt);
+      if (Number.isFinite(availMs) && availMs <= nowMs) {
+        c.status = 'available';
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function collectAffiliateWhatsappSet(state: StoreState, affiliateEmailNorm: string): Set<string> {
+  const phones = new Set<string>();
+  for (const lead of state.leads || []) {
+    if (lead.email.trim().toLowerCase() === affiliateEmailNorm) {
+      const d = normalizeWhatsappDigits(lead.whatsapp);
+      if (d) phones.add(d);
+    }
+  }
+  for (const asm of state.assessments || []) {
+    if (asm.email.trim().toLowerCase() === affiliateEmailNorm) {
+      const d = normalizeWhatsappDigits(asm.input?.whatsapp);
+      if (d) phones.add(d);
+    }
+  }
+  for (const draft of Object.values(state.drafts || {})) {
+    if (draft.email.trim().toLowerCase() === affiliateEmailNorm) {
+      const d = normalizeWhatsappDigits(draft.formData?.whatsapp);
+      if (d) phones.add(d);
+    }
+  }
+  return phones;
+}
+
+function recordAffiliateCommission(
+  state: StoreState,
+  params: {
+    orderId: string;
+    buyerEmail: string;
+    buyerName: string;
+    buyerWhatsapp?: string;
+    paidAmountBrl: number;
+    affiliateCode?: string;
+  }
+): AffiliateCommission | null {
+  const codeNorm = (params.affiliateCode || '').trim().toUpperCase();
+  if (!codeNorm || params.paidAmountBrl <= 0) return null;
+  if (!state.commissions) state.commissions = [];
+  if (state.commissions.some(c => c.orderId === params.orderId)) {
+    return null;
+  }
+
+  const affiliate = Object.values(state.affiliates || {}).find(
+    a => a.referralCode.trim().toUpperCase() === codeNorm
+  );
+  if (!affiliate) return null;
+
+  const affiliateEmailNorm = affiliate.email.trim().toLowerCase();
+  const buyerEmailNorm = params.buyerEmail.trim().toLowerCase();
+
+  // Trava anti-autoindicação por e-mail
+  if (affiliateEmailNorm === buyerEmailNorm) {
+    recordSanitizedGtmEvent(state, 'affiliate_self_referral_blocked', {
+      order_id: params.orderId,
+      reason: 'same_email'
+    });
+    return null;
+  }
+
+  // Trava anti-autoindicação por WhatsApp
+  const buyerPhone = normalizeWhatsappDigits(params.buyerWhatsapp);
+  if (buyerPhone) {
+    const affPhones = collectAffiliateWhatsappSet(state, affiliateEmailNorm);
+    if (affPhones.has(buyerPhone)) {
+      recordSanitizedGtmEvent(state, 'affiliate_self_referral_blocked', {
+        order_id: params.orderId,
+        reason: 'same_whatsapp'
+      });
+      return null;
+    }
+  }
+
+  const now = Date.now();
+  const commission: AffiliateCommission = {
+    id: `COM-${now}-${Math.floor(100 + Math.random() * 899)}`,
+    affiliateEmail: affiliateEmailNorm,
+    affiliateCode: affiliate.referralCode,
+    orderId: params.orderId,
+    buyerName: params.buyerName.trim() || 'Cliente EmagreSLIM',
+    buyerEmail: buyerEmailNorm,
+    orderAmountBrl: Number(params.paidAmountBrl.toFixed(2)),
+    commissionRate: AFFILIATE_COMMISSION_RATE,
+    commissionBrl: Number((params.paidAmountBrl * AFFILIATE_COMMISSION_RATE).toFixed(2)),
+    status: 'pending_hold',
+    createdAt: new Date(now).toISOString(),
+    availableAt: new Date(now + AFFILIATE_HOLD_DAYS * 86400 * 1000).toISOString()
+  };
+
+  state.commissions.unshift(commission);
+  return commission;
+}
+
+function cancelCommissionForOrder(state: StoreState, orderId: string, reason: string): boolean {
+  if (!state.commissions) state.commissions = [];
+  let cancelledAny = false;
+  for (const c of state.commissions) {
+    if (c.orderId === orderId && c.status !== 'paid' && c.status !== 'cancelled_refund') {
+      const prevPayoutId = c.payoutRequestId;
+      c.status = 'cancelled_refund';
+      c.cancelReason = reason;
+      c.payoutRequestId = undefined;
+      cancelledAny = true;
+
+      if (prevPayoutId && state.payoutRequests) {
+        const payout = state.payoutRequests.find(p => p.id === prevPayoutId && p.status === 'requested');
+        if (payout) {
+          payout.commissionIds = payout.commissionIds.filter(id => id !== c.id);
+          payout.amountBrl = Number(Math.max(0, payout.amountBrl - c.commissionBrl).toFixed(2));
+          if (payout.commissionIds.length === 0 || payout.amountBrl <= 0) {
+            payout.status = 'rejected';
+            payout.processedAt = new Date().toISOString();
+            payout.adminNote = `Saque cancelado automaticamente: ${reason}`;
+          }
+        }
+      }
+    }
+  }
+  return cancelledAny;
+}
+
+function onOrderApprovedSideEffects(state: StoreState, draft: OrderDraft): void {
+  if (!draft.paidAt) {
+    draft.paidAt = new Date().toISOString();
+  }
+  // 1. Todo cliente que compra ganha automaticamente seu perfil e link de afiliado (50%)
+  ensureAffiliateProfile(state, draft.email, draft.memberName);
+
+  // 2. Incrementa contador de uso do cupom aplicado
+  if (draft.couponCode) {
+    const codeNorm = draft.couponCode.trim().toUpperCase();
+    const coupon = (state.coupons || []).find(c => c.code.trim().toUpperCase() === codeNorm);
+    if (coupon) {
+      coupon.usesCount = (coupon.usesCount || 0) + 1;
+    }
+  }
+
+  // 3. Registra comissão de 50% para o afiliado indicador (carência de 10 dias)
+  if (draft.affiliateCode) {
+    const paidAmount =
+      typeof draft.totalAmountBrl === 'number'
+        ? draft.totalAmountBrl
+        : computeOrderTotalBrl(Boolean(draft.includeChaFit21D));
+    recordAffiliateCommission(state, {
+      orderId: draft.orderId,
+      buyerEmail: draft.email,
+      buyerName: draft.memberName,
+      buyerWhatsapp: draft.formData?.whatsapp,
+      paidAmountBrl: paidAmount,
+      affiliateCode: draft.affiliateCode
+    });
+  }
+}
+
+function generateOrderId(): string {
+  return `ORD-2026-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
 }
 
 function getAdminPassword(): string {
@@ -99,6 +485,54 @@ function requireAdmin(
     return;
   }
   next();
+}
+
+function signClientToken(email: string): string {
+  const exp = Date.now() + 7 * 24 * 3600 * 1000;
+  const payload = Buffer.from(
+    JSON.stringify({ role: 'client', email: email.trim().toLowerCase(), exp })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getTokenSecret()).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyClientToken(token: string | undefined): string | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(payload)
+    .digest('base64url');
+  if (sig.length !== expectedSig.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as {
+      role?: string;
+      email?: string;
+      exp?: number;
+    };
+    if (
+      parsed.role === 'client' &&
+      typeof parsed.email === 'string' &&
+      parsed.email.includes('@') &&
+      typeof parsed.exp === 'number' &&
+      parsed.exp > Date.now()
+    ) {
+      return parsed.email.trim().toLowerCase();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hashClientOtp(emailNorm: string, code: string): string {
+  return crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`${emailNorm}:${code.trim()}`)
+    .digest('hex');
 }
 
 function resolvePublicBaseUrl(req: express.Request): string {
@@ -172,8 +606,8 @@ function buildFreeMappingEmailHtml(params: {
         <strong>Movimento sugerido:</strong> ${escapeHtml(analysis.exerciseRecommendationTitle)} — ${escapeHtml(analysis.exerciseRecommendationDetail)}
       </p>
       <div style="margin-top: 16px;">
-        <a href="${escapeHtml(params.baseUrl)}" style="display: inline-block; background: #03422A; color: #ffffff; text-decoration: none; font-size: 13px; font-weight: bold; padding: 10px 18px; border-radius: 8px;">
-          Acessar EmagreSLIM
+        <a href="${escapeHtml(params.baseUrl)}/cliente" style="display: inline-block; background: #03422A; color: #ffffff; text-decoration: none; font-size: 13px; font-weight: bold; padding: 10px 18px; border-radius: 8px;">
+          Acessar minha Área do Cliente
         </a>
       </div>
     </div>
@@ -253,6 +687,14 @@ function buildPlanDeliveredEmailHtml(record: AssessmentRecord, baseUrl: string):
     <p style="font-size: 14px; font-weight: bold; color: #1c1917; margin: 18px 0 8px 0;">Seu Cardápio Diário Personalizado:</p>
     ${mealsHtml}
     ${chaFitBlock}
+    <div style="margin-top: 18px; padding: 14px; background: #F9F8F4; border: 1px solid #e7e5e4; border-radius: 8px;">
+      <p style="font-size: 12px; color: #44403c; margin: 0 0 10px 0;">
+        <strong>Perdeu o PDF ou quer fazer sua próxima reavaliação?</strong> Seus planos e avaliações ficam sempre salvos na sua Área do Cliente:
+      </p>
+      <a href="${escapeHtml(baseUrl)}/cliente" style="display: inline-block; background: #03422A; color: #ffffff; text-decoration: none; font-size: 12px; font-weight: bold; padding: 9px 16px; border-radius: 8px;">
+        Abrir minha Área do Cliente
+      </a>
+    </div>
   `;
 }
 
@@ -302,7 +744,8 @@ async function sendRealEmail(params: {
 
   // 1. Prioridade: SMTP próprio (ex.: Hostinger contato@emagreslim.com.br)
   if (isSmtpConfigured()) {
-    const host = process.env.SMTP_HOST?.trim() || 'smtp.hostinger.com';
+    const rawHost = process.env.SMTP_HOST?.trim() || 'smtp.hostinger.com';
+    const host = rawHost.toLowerCase() === 'mtp.hostinger.com' ? 'smtp.hostinger.com' : rawHost;
     const portRaw = Number(process.env.SMTP_PORT || '465');
     const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 465;
     const user = process.env.SMTP_USER!.trim();
@@ -462,6 +905,24 @@ function isMetaCapiConfigured(): boolean {
   );
 }
 
+function isMetaCapiEnvironmentAllowed(): boolean {
+  if (process.env.META_CAPI_TEST_EVENT_CODE?.trim()) return true;
+  if (process.env.VERCEL_ENV) {
+    return process.env.VERCEL_ENV === 'production';
+  }
+  return process.env.NODE_ENV === 'production';
+}
+
+function sanitizeEventSourceUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return undefined;
+  }
+}
+
 function sha256Meta(value: string): string {
   return crypto.createHash('sha256').update(value.trim().toLowerCase()).digest('hex');
 }
@@ -501,7 +962,7 @@ function extractMetaTrackingFromBody(req: express.Request): {
   const fbc = typeof mt.fbc === 'string' && mt.fbc.trim() ? mt.fbc.trim().slice(0, 200) : undefined;
   const eventSourceUrl =
     typeof mt.eventSourceUrl === 'string' && mt.eventSourceUrl.startsWith('http')
-      ? mt.eventSourceUrl.slice(0, 500)
+      ? sanitizeEventSourceUrl(mt.eventSourceUrl.slice(0, 500))
       : undefined;
   const metaEventId =
     typeof req.body?.metaEventId === 'string' && req.body.metaEventId.trim()
@@ -536,19 +997,58 @@ async function sendMetaCapiEvent(
   const accessToken = process.env.META_CAPI_ACCESS_TOKEN?.trim();
   if (!pixelId || !accessToken) return;
 
+  if (!isMetaCapiEnvironmentAllowed()) {
+    state.gtmEvents.unshift({
+      id: `CAPI-${String(state.gtmEvents.length + 1).padStart(3, '0')}`,
+      time: new Date().toLocaleTimeString('pt-BR', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      }),
+      eventName: `meta_capi_${params.eventName.toLowerCase()}`,
+      payload: JSON.stringify({ event_name: params.eventName, event_id: params.eventId }),
+      audit: 'Bloqueado — Ambiente não-produção (defina META_CAPI_TEST_EVENT_CODE para testar)'
+    });
+    return;
+  }
+
+  if (!state.sentConversionEvents) state.sentConversionEvents = {};
+  if (state.sentConversionEvents[params.eventId]) {
+    return;
+  }
+
+  const claimed = await claimConversionEventId({
+    eventId: params.eventId,
+    eventName: params.eventName,
+    orderId: params.orderId
+  });
+  if (!claimed) {
+    return;
+  }
+
   const userData: Record<string, unknown> = {
     country: [sha256Meta('br')]
   };
   if (params.email && params.email.includes('@')) {
-    userData.em = [sha256Meta(params.email)];
+    const hashedEmail = sha256Meta(params.email);
+    userData.em = [hashedEmail];
+    userData.external_id = [hashedEmail];
+  } else if (params.orderId) {
+    userData.external_id = [sha256Meta(params.orderId)];
   }
   const hashedPhone = normalizeBrazilPhoneForMeta(params.phone);
   if (hashedPhone) {
     userData.ph = [hashedPhone];
   }
-  const firstName = params.memberName?.trim().split(/\s+/)[0];
-  if (firstName && firstName.length >= 2) {
-    userData.fn = [sha256Meta(firstName)];
+  const nameParts = params.memberName?.trim().split(/\s+/).filter(Boolean) || [];
+  if (nameParts[0] && nameParts[0].length >= 2) {
+    userData.fn = [sha256Meta(nameParts[0])];
+  }
+  if (nameParts.length >= 2) {
+    const lastName = nameParts[nameParts.length - 1];
+    if (lastName.length >= 2) {
+      userData.ln = [sha256Meta(lastName)];
+    }
   }
   if (params.clientIp) {
     userData.client_ip_address = params.clientIp;
@@ -580,6 +1080,7 @@ async function sendMetaCapiEvent(
     customData.order_id = params.orderId;
   }
 
+  const cleanSourceUrl = sanitizeEventSourceUrl(params.eventSourceUrl);
   const testEventCode = process.env.META_CAPI_TEST_EVENT_CODE?.trim();
   const bodyPayload: Record<string, unknown> = {
     data: [
@@ -588,7 +1089,7 @@ async function sendMetaCapiEvent(
         event_time: Math.floor(Date.now() / 1000),
         event_id: params.eventId,
         action_source: 'website',
-        event_source_url: params.eventSourceUrl || 'https://www.emagreslim.com.br/',
+        ...(cleanSourceUrl ? { event_source_url: cleanSourceUrl } : {}),
         user_data: userData,
         ...(Object.keys(customData).length > 0 ? { custom_data: customData } : {})
       }
@@ -610,8 +1111,35 @@ async function sendMetaCapiEvent(
 
     const resJson = (await res.json().catch(() => ({}))) as {
       events_received?: number;
-      error?: { message?: string };
+      error?: { message?: string; code?: number; error_subcode?: number };
     };
+
+    if (!res.ok) {
+      const errDetail = `HTTP ${res.status} (code=${resJson.error?.code ?? 'n/a'}, subcode=${resJson.error?.error_subcode ?? 'n/a'}): ${resJson.error?.message || 'verificar token/pixel/categoria'}`;
+      console.error(`[Meta CAPI Error] event=${params.eventName} eventId=${params.eventId} -> ${errDetail}`);
+      await updateConversionEventStatus({
+        eventId: params.eventId,
+        status: 'failed',
+        httpStatus: res.status,
+        errorMessage: errDetail
+      });
+      state.sentConversionEvents[params.eventId] = {
+        eventName: params.eventName,
+        status: 'failed',
+        updatedAt: new Date().toISOString()
+      };
+    } else {
+      await updateConversionEventStatus({
+        eventId: params.eventId,
+        status: 'sent',
+        httpStatus: res.status
+      });
+      state.sentConversionEvents[params.eventId] = {
+        eventName: params.eventName,
+        status: 'sent',
+        updatedAt: new Date().toISOString()
+      };
+    }
 
     const ev: GtmAuditEvent = {
       id: `CAPI-${String(state.gtmEvents.length + 1).padStart(3, '0')}`,
@@ -636,7 +1164,12 @@ async function sendMetaCapiEvent(
     state.gtmEvents.unshift(ev);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'erro de rede';
-    console.error('Meta CAPI error:', msg);
+    console.error(`[Meta CAPI Network Error] event=${params.eventName} eventId=${params.eventId} -> ${msg}`);
+    await updateConversionEventStatus({
+      eventId: params.eventId,
+      status: 'failed',
+      errorMessage: msg
+    });
     const ev: GtmAuditEvent = {
       id: `CAPI-${String(state.gtmEvents.length + 1).padStart(3, '0')}`,
       time: new Date().toLocaleTimeString('pt-BR', {
@@ -652,29 +1185,120 @@ async function sendMetaCapiEvent(
   }
 }
 
+interface MercadoPagoPaymentObj {
+  id?: number | string;
+  status?: string;
+  external_reference?: string;
+  transaction_amount?: number;
+  currency_id?: string;
+}
+
+function isApprovedMercadoPagoPaymentValid(
+  payment: MercadoPagoPaymentObj,
+  expectedOrderId?: string,
+  expectedAmountBrl?: number
+): boolean {
+  if (payment.status !== 'approved') return false;
+  if (expectedOrderId && payment.external_reference !== expectedOrderId) {
+    return false;
+  }
+  if (payment.currency_id && payment.currency_id !== 'BRL') {
+    return false;
+  }
+  if (
+    typeof expectedAmountBrl === 'number' &&
+    Number.isFinite(expectedAmountBrl) &&
+    (typeof payment.transaction_amount !== 'number' ||
+      payment.transaction_amount < expectedAmountBrl - 0.01)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+let mpWebhookSecretWarned = false;
+
+function verifyMercadoPagoWebhookSignature(
+  req: express.Request,
+  dataId: string
+): { valid: boolean; reason?: string } {
+  const secret = process.env.MERCADOPAGO_WEBHOOK_SECRET?.trim();
+  if (!secret) {
+    if (!mpWebhookSecretWarned) {
+      mpWebhookSecretWarned = true;
+      console.warn(
+        '[Mercado Pago Webhook] MERCADOPAGO_WEBHOOK_SECRET não configurado; validação HMAC x-signature está em modo permissivo.'
+      );
+    }
+    return { valid: true };
+  }
+
+  const xSignature = typeof req.headers['x-signature'] === 'string' ? req.headers['x-signature'] : '';
+  const xRequestId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'] : '';
+  if (!xSignature || !xRequestId) {
+    return { valid: false, reason: 'Cabeçalhos x-signature ou x-request-id ausentes.' };
+  }
+
+  let ts = '';
+  let v1 = '';
+  for (const part of xSignature.split(',')) {
+    const [rawKey, rawVal] = part.split('=');
+    const key = rawKey?.trim();
+    const val = rawVal?.trim();
+    if (key === 'ts' && val) ts = val;
+    if (key === 'v1' && val) v1 = val;
+  }
+  if (!ts || !v1) {
+    return { valid: false, reason: 'Formato de x-signature inválido.' };
+  }
+
+  const tsNum = Number(ts);
+  if (Number.isFinite(tsNum)) {
+    const tsSeconds = tsNum > 1e12 ? Math.floor(tsNum / 1000) : tsNum;
+    if (Math.abs(Math.floor(Date.now() / 1000) - tsSeconds) > 900) {
+      return { valid: false, reason: 'Timestamp x-signature expirado.' };
+    }
+  }
+
+  const manifest = `id:${dataId.toLowerCase()};request-id:${xRequestId};ts:${ts};`;
+  const expectedHex = crypto.createHmac('sha256', secret).update(manifest).digest('hex');
+
+  try {
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const providedBuf = Buffer.from(v1, 'hex');
+    if (expectedBuf.length !== providedBuf.length) {
+      return { valid: false, reason: 'Assinatura HMAC inválida.' };
+    }
+    const ok = crypto.timingSafeEqual(expectedBuf, providedBuf);
+    return ok ? { valid: true } : { valid: false, reason: 'Assinatura HMAC não confere.' };
+  } catch {
+    return { valid: false, reason: 'Assinatura HMAC malformada.' };
+  }
+}
+
 async function fetchMercadoPagoPaymentStatus(params: {
   accessToken: string;
   paymentId?: string;
   orderId?: string;
+  expectedAmountBrl?: number;
 }): Promise<{ approved: boolean; mpPaymentId?: string; status?: string }> {
   try {
     if (params.paymentId) {
-      const res = await fetch(`https://api.mercadopago.com/v1/payments/${params.paymentId}`, {
+      const res = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(params.paymentId)}`, {
         headers: { Authorization: `Bearer ${params.accessToken}` }
       });
       if (res.ok) {
-        const payment = (await res.json()) as {
-          id?: number | string;
-          status?: string;
-          external_reference?: string;
-        };
-        if (
-          !params.orderId ||
-          !payment.external_reference ||
-          payment.external_reference === params.orderId
-        ) {
+        const payment = (await res.json()) as MercadoPagoPaymentObj;
+        // Exige correspondência estrita de external_reference (nunca aceita external_reference ausente)
+        const refMatches = !params.orderId || payment.external_reference === params.orderId;
+        if (refMatches) {
+          const validApproved = isApprovedMercadoPagoPaymentValid(
+            payment,
+            params.orderId,
+            params.expectedAmountBrl
+          );
           return {
-            approved: payment.status === 'approved',
+            approved: validApproved,
             mpPaymentId: payment.id ? String(payment.id) : params.paymentId,
             status: payment.status
           };
@@ -691,9 +1315,11 @@ async function fetchMercadoPagoPaymentStatus(params: {
       });
       if (res.ok) {
         const data = (await res.json()) as {
-          results?: Array<{ id?: number | string; status?: string }>;
+          results?: MercadoPagoPaymentObj[];
         };
-        const approvedPayment = data.results?.find(p => p.status === 'approved');
+        const approvedPayment = data.results?.find(p =>
+          isApprovedMercadoPagoPaymentValid(p, params.orderId, params.expectedAmountBrl)
+        );
         if (approvedPayment) {
           return {
             approved: true,
@@ -719,18 +1345,20 @@ async function fetchMercadoPagoPaymentStatus(params: {
 
 export function createApiApp(): express.Express {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '3mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
       service: 'emagreslim-prod',
       mercadoPagoConfigured: Boolean(process.env.MERCADOPAGO_ACCESS_TOKEN?.trim()),
+      mpWebhookSecretConfigured: Boolean(process.env.MERCADOPAGO_WEBHOOK_SECRET?.trim()),
       databaseConfigured: Boolean(getDatabaseUrl()),
       smtpConfigured: isSmtpConfigured(),
       resendConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
       emailConfigured: isEmailProviderConfigured(),
-      metaCapiConfigured: isMetaCapiConfigured()
+      metaCapiConfigured: isMetaCapiConfigured(),
+      metaCapiProductionEnabled: isMetaCapiConfigured() && isMetaCapiEnvironmentAllowed()
     });
   });
 
@@ -885,6 +1513,9 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
   app.get('/api/admin/state', requireAdmin, async (_req, res) => {
     const state = await loadStore();
+    if (refreshMaturedCommissions(state)) {
+      await saveStore(state);
+    }
     res.json({
       ...state,
       leads: buildSyncedLeads(state)
@@ -911,10 +1542,18 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
     const data = parsed.data;
     const sanity = evaluateDataSanityLock({
+      memberName: data.memberName,
+      whatsapp: data.whatsapp,
       age: data.age,
       heightCm: data.heightCm,
       weightKg: data.weightKg,
-      targetWeightKg: data.targetWeightKg
+      targetWeightKg: data.targetWeightKg,
+      waterIntakeLiters:
+        typeof req.body?.waterIntakeLiters === 'number' ? req.body.waterIntakeLiters : undefined,
+      exerciseMinutesPerWeek:
+        typeof req.body?.exerciseMinutesPerWeek === 'number'
+          ? req.body.exerciseMinutesPerWeek
+          : undefined
     });
     if (sanity.blocked) {
       const state = await loadStore();
@@ -1026,7 +1665,9 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const memberName =
       typeof req.body?.memberName === 'string' ? req.body.memberName.trim() : 'Membro';
     const includeChaFit21D = req.body?.includeChaFit21D === true;
-    const totalAmountBrl = computeOrderTotalBrl(includeChaFit21D);
+    const rawCouponCode = typeof req.body?.couponCode === 'string' ? req.body.couponCode.trim() : '';
+    const rawAffiliateCode =
+      typeof req.body?.affiliateCode === 'string' ? req.body.affiliateCode.trim().toUpperCase().slice(0, 24) : '';
     const formData = req.body?.formData as AssessmentInput | undefined;
 
     if (!email || !email.includes('@')) {
@@ -1035,34 +1676,30 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
 
     const state = await loadStore();
-    const orderId = `ORD-2026-${Math.floor(1000 + Math.random() * 8999)}`;
+    const baseTotalBrl = computeOrderTotalBrl(includeChaFit21D);
+    let totalAmountBrl = baseTotalBrl;
+    let appliedCouponCode: string | undefined;
+    let discountAmountBrl = 0;
+
+    if (rawCouponCode) {
+      const validation = validateCouponCode(state, rawCouponCode, includeChaFit21D);
+      if (!validation.valid) {
+        res.status(400).json({ error: validation.reason || 'Cupom inválido ou expirado.' });
+        return;
+      }
+      appliedCouponCode = validation.coupon!.code.toUpperCase();
+      discountAmountBrl = validation.discountAmountBrl;
+      totalAmountBrl = validation.finalTotalBrl;
+    }
+
+    const orderId = generateOrderId();
     const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
 
-    const checkoutItems: Array<{
-      id: string;
-      title: string;
-      quantity: number;
-      currency_id: string;
-      unit_price: number;
-    }> = [
-      {
-        id: 'emagreslim-avaliacao-completa',
-        title: 'EmagreSLIM — Avaliação Nutricional Completa & Plano Personalizado',
-        quantity: 1,
-        currency_id: 'BRL',
-        unit_price: PLAN_PRICE_BRL
-      }
-    ];
-
-    if (includeChaFit21D) {
-      checkoutItems.push({
-        id: 'emagreslim-chafit-21d',
-        title: 'CháFit 21D — Guia Digital de Chás e Hábitos para Sua Rotina (PDF)',
-        quantity: 1,
-        currency_id: 'BRL',
-        unit_price: CHAFIT_PRICE_BRL
-      });
-    }
+    const checkoutItems = buildDiscountedCheckoutItems(
+      includeChaFit21D,
+      discountAmountBrl,
+      appliedCouponCode
+    );
 
     const metaCtx = extractMetaTrackingFromBody(req);
     const checkoutContentIds = includeChaFit21D
@@ -1118,7 +1755,10 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           paymentStatus: 'pending',
           includeChaFit21D,
           totalAmountBrl,
-          upsellPaymentStatus: includeChaFit21D ? 'none' : 'none',
+          couponCode: appliedCouponCode,
+          discountAmountBrl: discountAmountBrl > 0 ? discountAmountBrl : undefined,
+          affiliateCode: rawAffiliateCode || undefined,
+          upsellPaymentStatus: 'none',
           mpPreferenceId: mpData.id,
           fbp: metaCtx.fbp,
           fbc: metaCtx.fbc,
@@ -1135,7 +1775,9 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           order_id: orderId,
           gateway: 'mercadopago',
           amount_brl: totalAmountBrl,
-          include_chafit_21d: includeChaFit21D
+          include_chafit_21d: includeChaFit21D,
+          coupon_applied: Boolean(appliedCouponCode),
+          has_affiliate: Boolean(rawAffiliateCode)
         });
         await sendMetaCapiEvent(state, {
           eventName: 'InitiateCheckout',
@@ -1162,6 +1804,9 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           orderId,
           includeChaFit21D,
           totalAmountBrl,
+          originalTotalBrl: baseTotalBrl,
+          discountAmountBrl,
+          couponCode: appliedCouponCode,
           checkoutUrl: mpData.init_point,
           sandboxUrl: mpData.sandbox_init_point
         });
@@ -1173,8 +1818,8 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       }
     }
 
-    // Modo teste / preview quando MERCADOPAGO_ACCESS_TOKEN ainda não está configurado
-    state.drafts[orderId] = {
+    // Modo teste / preview quando MERCADOPAGO_ACCESS_TOKEN não está configurado — NUNCA dispara CAPI Purchase real
+    const demoDraft: OrderDraft = {
       orderId,
       email,
       memberName,
@@ -1182,6 +1827,10 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       paymentStatus: 'approved',
       includeChaFit21D,
       totalAmountBrl,
+      couponCode: appliedCouponCode,
+      discountAmountBrl: discountAmountBrl > 0 ? discountAmountBrl : undefined,
+      affiliateCode: rawAffiliateCode || undefined,
+      paidAt: new Date().toISOString(),
       upsellPaymentStatus: 'none',
       fbp: metaCtx.fbp,
       fbc: metaCtx.fbc,
@@ -1193,12 +1842,15 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       formData,
       updatedAt: new Date().toISOString()
     };
+    state.drafts[orderId] = demoDraft;
+    onOrderApprovedSideEffects(state, demoDraft);
 
     recordSanitizedGtmEvent(state, 'paid_assessment_purchased', {
       order_id: orderId,
       gateway: 'demo_preview',
       amount_brl: totalAmountBrl,
-      include_chafit_21d: includeChaFit21D
+      include_chafit_21d: includeChaFit21D,
+      coupon_applied: Boolean(appliedCouponCode)
     });
     await enqueueIdempotentEmail(state, {
       idempotencyKey: `purchase:${orderId}`,
@@ -1207,24 +1859,6 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       templateKey: 'purchase_confirmed',
       assessmentNumber: 1
     });
-    await sendMetaCapiEvent(state, {
-      eventName: 'Purchase',
-      eventId: `purchase_${orderId}`,
-      email,
-      phone: formData?.whatsapp,
-      memberName,
-      fbp: metaCtx.fbp,
-      fbc: metaCtx.fbc,
-      clientIp: metaCtx.clientIp,
-      clientUserAgent: metaCtx.clientUserAgent,
-      eventSourceUrl: metaCtx.eventSourceUrl,
-      value: totalAmountBrl,
-      contentName: includeChaFit21D
-        ? 'Plano EmagreSLIM + Guia ChaFit 21D'
-        : 'Plano EmagreSLIM Personalizado',
-      contentIds: checkoutContentIds,
-      orderId
-    });
 
     await saveStore(state);
     res.json({
@@ -1232,6 +1866,9 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       orderId,
       includeChaFit21D,
       totalAmountBrl,
+      originalTotalBrl: baseTotalBrl,
+      discountAmountBrl,
+      couponCode: appliedCouponCode,
       emailConfirmed: false
     });
   });
@@ -1281,13 +1918,15 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const check = await fetchMercadoPagoPaymentStatus({
       accessToken: mpToken,
       paymentId: paymentId || undefined,
-      orderId
+      orderId,
+      expectedAmountBrl: totalAmountBrl
     });
 
     if (check.approved) {
       draft.paymentStatus = 'approved';
       draft.mpPaymentId = check.mpPaymentId;
       draft.updatedAt = new Date().toISOString();
+      onOrderApprovedSideEffects(state, draft);
 
       recordSanitizedGtmEvent(state, 'paid_assessment_purchased', {
         order_id: orderId,
@@ -1385,6 +2024,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const memberName = assessment?.memberName || draft?.memberName || 'Membro';
     const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
     const upsellRef = `${resolvedOrderId}:CHAFIT`;
+    const metaCtx = extractMetaTrackingFromBody(req);
 
     if (mpToken) {
       const baseUrl = resolvePublicBaseUrl(req);
@@ -1443,6 +2083,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         if (draft) {
           draft.upsellPaymentStatus = 'pending';
           draft.upsellMpPreferenceId = mpData.id;
+          draft.fbp = draft.fbp || metaCtx.fbp;
+          draft.fbc = draft.fbc || metaCtx.fbc;
+          draft.clientIp = draft.clientIp || metaCtx.clientIp;
+          draft.clientUserAgent = draft.clientUserAgent || metaCtx.clientUserAgent;
+          draft.eventSourceUrl = draft.eventSourceUrl || metaCtx.eventSourceUrl || `${baseUrl}/`;
           draft.updatedAt = new Date().toISOString();
         } else {
           state.drafts[resolvedOrderId] = {
@@ -1455,6 +2100,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
             totalAmountBrl: PLAN_PRICE_BRL,
             upsellPaymentStatus: 'pending',
             upsellMpPreferenceId: mpData.id,
+            fbp: metaCtx.fbp,
+            fbc: metaCtx.fbc,
+            clientIp: metaCtx.clientIp,
+            clientUserAgent: metaCtx.clientUserAgent,
+            eventSourceUrl: metaCtx.eventSourceUrl || `${baseUrl}/`,
             updatedAt: new Date().toISOString()
           };
         }
@@ -1463,6 +2113,22 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           order_id: resolvedOrderId,
           amount_brl: CHAFIT_PRICE_BRL,
           gateway: 'mercadopago'
+        });
+        await sendMetaCapiEvent(state, {
+          eventName: 'InitiateCheckout',
+          eventId: metaCtx.metaEventId || `ic_upsell_${resolvedOrderId}`,
+          email,
+          phone: draft?.formData?.whatsapp || assessment?.input?.whatsapp,
+          memberName,
+          fbp: metaCtx.fbp || draft?.fbp,
+          fbc: metaCtx.fbc || draft?.fbc,
+          clientIp: metaCtx.clientIp || draft?.clientIp,
+          clientUserAgent: metaCtx.clientUserAgent || draft?.clientUserAgent,
+          eventSourceUrl: metaCtx.eventSourceUrl || draft?.eventSourceUrl || `${baseUrl}/`,
+          value: CHAFIT_PRICE_BRL,
+          contentName: 'Guia Digital ChaFit 21D',
+          contentIds: ['emagreslim-chafit-21d'],
+          orderId: upsellRef
         });
         await saveStore(state);
 
@@ -1560,7 +2226,8 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const check = await fetchMercadoPagoPaymentStatus({
       accessToken: mpToken,
       paymentId: paymentId || undefined,
-      orderId: `${orderId}:CHAFIT`
+      orderId: `${orderId}:CHAFIT`,
+      expectedAmountBrl: CHAFIT_PRICE_BRL
     });
 
     if (check.approved) {
@@ -1666,130 +2333,235 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
   app.post('/api/webhooks/mercadopago', async (req, res) => {
     const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
-    const paymentId =
+    const rawTopic = String(req.body?.type || req.body?.topic || req.query.topic || req.query.type || 'payment').toLowerCase();
+    const resourceId =
       (req.body?.data?.id && String(req.body.data.id)) ||
       (typeof req.query['data.id'] === 'string' ? req.query['data.id'] : '') ||
       (typeof req.query.id === 'string' ? req.query.id : '');
 
-    if (!mpToken || !paymentId) {
+    if (!mpToken || !resourceId) {
       res.status(200).json({ received: true });
       return;
     }
 
-    try {
-      const mpRes = await fetch(`https://api.mercadopago.com/v1/payments/${paymentId}`, {
-        headers: { Authorization: `Bearer ${mpToken}` }
-      });
-      if (mpRes.ok) {
-        const payment = (await mpRes.json()) as {
-          status?: string;
-          external_reference?: string;
-        };
-        const extRef = payment.external_reference;
-        if (extRef && payment.status === 'approved') {
-          const state = await loadStore();
+    // Validação HMAC x-signature (quando MERCADOPAGO_WEBHOOK_SECRET está configurado)
+    const sigCheck = verifyMercadoPagoWebhookSignature(req, resourceId);
+    if (!sigCheck.valid) {
+      console.warn(`[Mercado Pago Webhook] Assinatura rejeitada: ${sigCheck.reason}`);
+      res.status(401).json({ error: 'Assinatura do webhook inválida.' });
+      return;
+    }
 
-          if (extRef.endsWith(':CHAFIT')) {
-            const baseOrderId = extRef.slice(0, -':CHAFIT'.length);
-            const draft = state.drafts[baseOrderId];
-            const assessment = state.assessments.find(a => a.orderId === baseOrderId);
-            const alreadyUnlocked =
-              draft?.upsellPaymentStatus === 'approved' || Boolean(assessment?.includeChaFit21D);
+    const processPaymentEvent = async (payment: MercadoPagoPaymentObj) => {
+      const extRef = payment.external_reference;
+      if (!extRef) return;
 
-            if (!alreadyUnlocked) {
-              if (draft) {
-                draft.includeChaFit21D = true;
-                draft.upsellPaymentStatus = 'approved';
-                draft.upsellMpPaymentId = paymentId;
-                draft.totalAmountBrl = computeOrderTotalBrl(true);
-                draft.updatedAt = new Date().toISOString();
-              }
-              if (assessment) {
-                assessment.includeChaFit21D = true;
-                assessment.totalAmountBrl = computeOrderTotalBrl(true);
-              }
-              recordSanitizedGtmEvent(state, 'upsell_chafit_purchased', {
-                order_id: baseOrderId,
-                gateway: 'mercadopago_webhook',
-                amount_brl: CHAFIT_PRICE_BRL
-              });
-              if (!draft?.metaUpsellSent) {
-                if (draft) draft.metaUpsellSent = true;
-                await sendMetaCapiEvent(state, {
-                  eventName: 'Purchase',
-                  eventId: `upsell_chafit_${baseOrderId}`,
-                  email: draft?.email || assessment?.email,
-                  phone: draft?.formData?.whatsapp || assessment?.input?.whatsapp,
-                  memberName: draft?.memberName || assessment?.memberName,
-                  fbp: draft?.fbp,
-                  fbc: draft?.fbc,
-                  clientIp: draft?.clientIp,
-                  clientUserAgent: draft?.clientUserAgent,
-                  eventSourceUrl: draft?.eventSourceUrl,
-                  value: CHAFIT_PRICE_BRL,
-                  contentName: 'Guia Digital ChaFit 21D',
-                  contentIds: ['emagreslim-chafit-21d'],
-                  orderId: `${baseOrderId}:CHAFIT`
-                });
-              }
-              await saveStore(state);
-            }
-          } else {
-            const draft = state.drafts[extRef];
-            if (draft && draft.paymentStatus !== 'approved') {
-              const includeChaFit21D = Boolean(draft.includeChaFit21D);
-              const totalAmountBrl =
-                typeof draft.totalAmountBrl === 'number'
-                  ? draft.totalAmountBrl
-                  : computeOrderTotalBrl(includeChaFit21D);
-
-              draft.paymentStatus = 'approved';
-              draft.mpPaymentId = paymentId;
-              draft.updatedAt = new Date().toISOString();
-
-              recordSanitizedGtmEvent(state, 'paid_assessment_purchased', {
-                order_id: extRef,
-                gateway: 'mercadopago_webhook',
-                amount_brl: totalAmountBrl,
-                include_chafit_21d: includeChaFit21D
-              });
-              await enqueueIdempotentEmail(state, {
-                idempotencyKey: `purchase:${extRef}`,
-                recipientEmail: draft.email,
-                memberName: draft.memberName,
-                templateKey: 'purchase_confirmed',
-                assessmentNumber: 1
-              });
-              if (!draft.metaPurchaseSent) {
-                draft.metaPurchaseSent = true;
-                await sendMetaCapiEvent(state, {
-                  eventName: 'Purchase',
-                  eventId: `purchase_${extRef}`,
-                  email: draft.email,
-                  phone: draft.formData?.whatsapp,
-                  memberName: draft.memberName,
-                  fbp: draft.fbp,
-                  fbc: draft.fbc,
-                  clientIp: draft.clientIp,
-                  clientUserAgent: draft.clientUserAgent,
-                  eventSourceUrl: draft.eventSourceUrl,
-                  value: totalAmountBrl,
-                  contentName: includeChaFit21D
-                    ? 'Plano EmagreSLIM + Guia ChaFit 21D'
-                    : 'Plano EmagreSLIM Personalizado',
-                  contentIds: includeChaFit21D
-                    ? ['emagreslim-avaliacao-completa', 'emagreslim-chafit-21d']
-                    : ['emagreslim-avaliacao-completa'],
-                  orderId: extRef
-                });
-              }
-              await saveStore(state);
-            }
-          }
+      // Cancelamento automático de comissão em caso de reembolso ou chargeback no Mercado Pago
+      if (payment.status === 'refunded' || payment.status === 'charged_back') {
+        const baseOrderId = extRef.endsWith(':CHAFIT') ? extRef.slice(0, -':CHAFIT'.length) : extRef;
+        const state = await loadStore();
+        const reason =
+          payment.status === 'charged_back'
+            ? 'Contestação (chargeback) confirmada pelo Mercado Pago'
+            : 'Reembolso confirmado pelo Mercado Pago';
+        const cancelled = cancelCommissionForOrder(state, baseOrderId, reason);
+        const draftRef = state.drafts[baseOrderId];
+        if (draftRef && !extRef.endsWith(':CHAFIT')) {
+          draftRef.paymentStatus = 'rejected';
+          draftRef.updatedAt = new Date().toISOString();
         }
+        const openRefund = (state.refundRequests || []).find(
+          r => r.orderId === baseOrderId && r.status === 'requested'
+        );
+        if (openRefund) {
+          openRefund.status = 'approved_refunded';
+          openRefund.processedAt = new Date().toISOString();
+          openRefund.adminNote = reason;
+        }
+        if (cancelled || draftRef || openRefund) {
+          recordSanitizedGtmEvent(state, 'order_refunded_webhook', {
+            order_id: baseOrderId,
+            mp_status: payment.status,
+            commission_cancelled: cancelled
+          });
+          await saveStore(state);
+        }
+        return;
+      }
+
+      if (payment.status !== 'approved') return;
+
+      const state = await loadStore();
+      const paymentIdStr = payment.id ? String(payment.id) : resourceId;
+
+      if (extRef.endsWith(':CHAFIT')) {
+        if (!isApprovedMercadoPagoPaymentValid(payment, extRef, CHAFIT_PRICE_BRL)) {
+          console.warn(`[Mercado Pago Webhook] Pagamento upsell divergente para ${extRef}`);
+          return;
+        }
+        const baseOrderId = extRef.slice(0, -':CHAFIT'.length);
+        const draft = state.drafts[baseOrderId];
+        const assessment = state.assessments.find(a => a.orderId === baseOrderId);
+        const alreadyUnlocked =
+          draft?.upsellPaymentStatus === 'approved' || Boolean(assessment?.includeChaFit21D);
+
+        if (!alreadyUnlocked) {
+          if (draft) {
+            draft.includeChaFit21D = true;
+            draft.upsellPaymentStatus = 'approved';
+            draft.upsellMpPaymentId = paymentIdStr;
+            draft.totalAmountBrl = computeOrderTotalBrl(true);
+            draft.updatedAt = new Date().toISOString();
+          }
+          if (assessment) {
+            assessment.includeChaFit21D = true;
+            assessment.totalAmountBrl = computeOrderTotalBrl(true);
+          }
+          recordSanitizedGtmEvent(state, 'upsell_chafit_purchased', {
+            order_id: baseOrderId,
+            gateway: 'mercadopago_webhook',
+            amount_brl: CHAFIT_PRICE_BRL
+          });
+          if (!draft?.metaUpsellSent) {
+            if (draft) draft.metaUpsellSent = true;
+            await sendMetaCapiEvent(state, {
+              eventName: 'Purchase',
+              eventId: `upsell_chafit_${baseOrderId}`,
+              email: draft?.email || assessment?.email,
+              phone: draft?.formData?.whatsapp || assessment?.input?.whatsapp,
+              memberName: draft?.memberName || assessment?.memberName,
+              fbp: draft?.fbp,
+              fbc: draft?.fbc,
+              clientIp: draft?.clientIp,
+              clientUserAgent: draft?.clientUserAgent,
+              eventSourceUrl: draft?.eventSourceUrl,
+              value: CHAFIT_PRICE_BRL,
+              contentName: 'Guia Digital ChaFit 21D',
+              contentIds: ['emagreslim-chafit-21d'],
+              orderId: `${baseOrderId}:CHAFIT`
+            });
+          }
+          await saveStore(state);
+        }
+        return;
+      }
+
+      const draft = state.drafts[extRef];
+      if (!draft) return;
+
+      const includeChaFit21D = Boolean(draft.includeChaFit21D);
+      const totalAmountBrl =
+        typeof draft.totalAmountBrl === 'number'
+          ? draft.totalAmountBrl
+          : computeOrderTotalBrl(includeChaFit21D);
+
+      if (!isApprovedMercadoPagoPaymentValid(payment, extRef, totalAmountBrl)) {
+        console.warn(`[Mercado Pago Webhook] Valor/moeda/referência divergentes para pedido ${extRef}`);
+        return;
+      }
+
+      if (draft.paymentStatus !== 'approved') {
+        draft.paymentStatus = 'approved';
+        draft.mpPaymentId = paymentIdStr;
+        draft.updatedAt = new Date().toISOString();
+        onOrderApprovedSideEffects(state, draft);
+
+        recordSanitizedGtmEvent(state, 'paid_assessment_purchased', {
+          order_id: extRef,
+          gateway: 'mercadopago_webhook',
+          amount_brl: totalAmountBrl,
+          include_chafit_21d: includeChaFit21D
+        });
+        await enqueueIdempotentEmail(state, {
+          idempotencyKey: `purchase:${extRef}`,
+          recipientEmail: draft.email,
+          memberName: draft.memberName,
+          templateKey: 'purchase_confirmed',
+          assessmentNumber: 1
+        });
+        if (!draft.metaPurchaseSent) {
+          draft.metaPurchaseSent = true;
+          await sendMetaCapiEvent(state, {
+            eventName: 'Purchase',
+            eventId: `purchase_${extRef}`,
+            email: draft.email,
+            phone: draft.formData?.whatsapp,
+            memberName: draft.memberName,
+            fbp: draft.fbp,
+            fbc: draft.fbc,
+            clientIp: draft.clientIp,
+            clientUserAgent: draft.clientUserAgent,
+            eventSourceUrl: draft.eventSourceUrl,
+            value: totalAmountBrl,
+            contentName: includeChaFit21D
+              ? 'Plano EmagreSLIM + Guia ChaFit 21D'
+              : 'Plano EmagreSLIM Personalizado',
+            contentIds: includeChaFit21D
+              ? ['emagreslim-avaliacao-completa', 'emagreslim-chafit-21d']
+              : ['emagreslim-avaliacao-completa'],
+            orderId: extRef
+          });
+        }
+        await saveStore(state);
+      }
+    };
+
+    try {
+      if (rawTopic.includes('merchant_order')) {
+        const moRes = await fetch(
+          `https://api.mercadopago.com/merchant_orders/${encodeURIComponent(resourceId)}`,
+          { headers: { Authorization: `Bearer ${mpToken}` } }
+        );
+        if (!moRes.ok) {
+          if (moRes.status >= 500) {
+            res.status(500).json({ error: 'Falha transitória ao consultar merchant_order.' });
+            return;
+          }
+          res.status(200).json({ received: true });
+          return;
+        }
+        const moData = (await moRes.json()) as {
+          external_reference?: string;
+          payments?: Array<{
+            id?: number | string;
+            status?: string;
+            transaction_amount?: number;
+            currency_id?: string;
+          }>;
+        };
+        const relevantPayments = (moData.payments || []).filter(
+          p => p.status === 'approved' || p.status === 'refunded' || p.status === 'charged_back'
+        );
+        for (const p of relevantPayments) {
+          await processPaymentEvent({
+            id: p.id,
+            status: p.status,
+            external_reference: moData.external_reference,
+            transaction_amount: p.transaction_amount,
+            currency_id: p.currency_id
+          });
+        }
+      } else {
+        const mpRes = await fetch(
+          `https://api.mercadopago.com/v1/payments/${encodeURIComponent(resourceId)}`,
+          { headers: { Authorization: `Bearer ${mpToken}` } }
+        );
+        if (!mpRes.ok) {
+          if (mpRes.status >= 500) {
+            res.status(500).json({ error: 'Falha transitória ao consultar pagamento.' });
+            return;
+          }
+          res.status(200).json({ received: true });
+          return;
+        }
+        const payment = (await mpRes.json()) as MercadoPagoPaymentObj;
+        await processPaymentEvent(payment);
       }
     } catch (err) {
       console.error('Mercado Pago webhook processing error:', err);
+      // Retorna 500 para permitir retry automático pelo Mercado Pago em falhas transitórias
+      res.status(500).json({ error: 'Erro interno ao processar webhook.' });
+      return;
     }
 
     res.status(200).json({ received: true });
@@ -1847,19 +2619,16 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
     const input = parsed.data;
     const sanity = evaluateDataSanityLock({
+      memberName: input.memberName,
+      whatsapp: input.whatsapp,
       age: input.age,
       heightCm: input.heightCm,
       weightKg: input.weightKg,
-      targetWeightKg: input.targetWeightKg
+      targetWeightKg: input.targetWeightKg,
+      waterIntakeLiters: input.waterIntakeLiters,
+      exerciseMinutesPerWeek: input.exerciseMinutesPerWeek,
+      previousWeightKg: input.reassessmentFeedback?.previousWeightKg
     });
-    if (sanity.blocked) {
-      res.status(422).json({
-        error: sanity.message,
-        reasons: sanity.reasons,
-        unusualDataBlocked: true
-      });
-      return;
-    }
 
     const state = await loadStore();
     const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
@@ -1871,6 +2640,21 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
 
     const evaluation = runEmagreSlimEngineV06(input);
+    if (sanity.blocked && !evaluation.emergencyRedirect) {
+      evaluation.eligibilityStatus = 'awaiting_review';
+      evaluation.requiresReview = true;
+      evaluation.prescriptionBlocked = true;
+      evaluation.prescription = null;
+      evaluation.blockedMessage = UNUSUAL_DATA_LOCK_MESSAGE;
+      evaluation.triggers = [
+        {
+          group: 'Conferência de Dados Incomuns',
+          reason: sanity.reasons.join(' · ')
+        },
+        ...evaluation.triggers
+      ];
+    }
+
     const sameMemberAssessments = state.assessments.filter(
       a => a.email.toLowerCase() === input.email.toLowerCase()
     );
@@ -1908,14 +2692,18 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       panConfirmedByMember: false,
       memberPanFeedback: '',
       includeChaFit21D,
-      totalAmountBrl
+      totalAmountBrl,
+      ...(sanity.blocked ? { unusualDataFlags: sanity.reasons } : {})
     };
 
     state.assessments.unshift(record);
+    ensureAffiliateProfile(state, input.email, input.memberName);
+
     recordSanitizedGtmEvent(state, 'paid_assessment_submitted', {
       assessment_id: newId,
       assessment_number: assessmentNumber,
-      include_chafit_21d: includeChaFit21D
+      include_chafit_21d: includeChaFit21D,
+      unusual_data_retained: sanity.blocked
     });
 
     if (evaluation.requiresReview && !evaluation.emergencyRedirect) {
@@ -1939,7 +2727,117 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
 
     await saveStore(state);
-    res.json({ record });
+    res.json({ record, unusualDataRetained: sanity.blocked });
+  });
+
+  app.put('/api/admin/assessments/:id', requireAdmin, async (req, res) => {
+    const state = await loadStore();
+    const target = state.assessments.find(a => a.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Avaliação não encontrada.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const nextInput: AssessmentInput = {
+      ...target.input,
+      ...(typeof body.memberName === 'string' && body.memberName.trim().length >= 2
+        ? { memberName: body.memberName.trim() }
+        : {}),
+      ...(typeof body.email === 'string' && body.email.includes('@')
+        ? { email: body.email.trim() }
+        : {}),
+      ...(typeof body.whatsapp === 'string' ? { whatsapp: body.whatsapp.trim() } : {}),
+      ...(body.sex === 'feminino' || body.sex === 'masculino' ? { sex: body.sex } : {}),
+      ...(typeof body.age === 'number' && Number.isFinite(body.age) ? { age: Math.round(body.age) } : {}),
+      ...(typeof body.weightKg === 'number' && Number.isFinite(body.weightKg)
+        ? { weightKg: Number(body.weightKg.toFixed(1)) }
+        : {}),
+      ...(typeof body.heightCm === 'number' && Number.isFinite(body.heightCm)
+        ? { heightCm: Math.round(body.heightCm) }
+        : {}),
+      ...(typeof body.targetWeightKg === 'number' && Number.isFinite(body.targetWeightKg)
+        ? { targetWeightKg: Number(body.targetWeightKg.toFixed(1)) }
+        : {}),
+      ...(typeof body.exerciseMinutesPerWeek === 'number' &&
+      Number.isFinite(body.exerciseMinutesPerWeek)
+        ? { exerciseMinutesPerWeek: Math.max(0, Math.round(body.exerciseMinutesPerWeek)) }
+        : {}),
+      ...(typeof body.waterIntakeLiters === 'number' && Number.isFinite(body.waterIntakeLiters)
+        ? { waterIntakeLiters: Number(Math.max(0.2, body.waterIntakeLiters).toFixed(2)) }
+        : {}),
+      ...(typeof body.medications === 'string' ? { medications: body.medications.trim() } : {}),
+      ...(typeof body.allergies === 'string' ? { allergies: body.allergies.trim() } : {}),
+      ...(typeof body.keepFoods === 'string' ? { keepFoods: body.keepFoods.trim() } : {}),
+      ...(typeof body.avoidFoods === 'string' ? { avoidFoods: body.avoidFoods.trim() } : {})
+    };
+
+    const wasBlocked = target.status !== 'completed';
+    const sanity = evaluateDataSanityLock({
+      memberName: nextInput.memberName,
+      whatsapp: nextInput.whatsapp,
+      age: nextInput.age,
+      heightCm: nextInput.heightCm,
+      weightKg: nextInput.weightKg,
+      targetWeightKg: nextInput.targetWeightKg,
+      waterIntakeLiters: nextInput.waterIntakeLiters,
+      exerciseMinutesPerWeek: nextInput.exerciseMinutesPerWeek,
+      previousWeightKg: nextInput.reassessmentFeedback?.previousWeightKg
+    });
+
+    const evaluation = runEmagreSlimEngineV06(nextInput);
+    if (sanity.blocked && !evaluation.emergencyRedirect) {
+      evaluation.eligibilityStatus = 'awaiting_review';
+      evaluation.requiresReview = true;
+      evaluation.prescriptionBlocked = true;
+      evaluation.prescription = null;
+      evaluation.blockedMessage = UNUSUAL_DATA_LOCK_MESSAGE;
+      evaluation.triggers = [
+        {
+          group: 'Conferência de Dados Incomuns',
+          reason: sanity.reasons.join(' · ')
+        },
+        ...evaluation.triggers
+      ];
+    }
+
+    target.memberName = nextInput.memberName;
+    target.email = nextInput.email;
+    target.input = nextInput;
+    target.engineResult = evaluation;
+    target.unusualDataFlags = sanity.blocked ? sanity.reasons : undefined;
+    target.editedByAdminAt = new Date().toISOString();
+
+    const releaseIfEligible = body.releaseIfEligible !== false;
+    if (evaluation.emergencyRedirect) {
+      target.status = 'emergency_redirect';
+    } else if (evaluation.requiresReview || !releaseIfEligible) {
+      target.status = 'awaiting_review';
+    } else {
+      target.status = 'completed';
+    }
+
+    if (wasBlocked && target.status === 'completed') {
+      const baseUrl = resolvePublicBaseUrl(req);
+      await enqueueIdempotentEmail(state, {
+        idempotencyKey: `${target.id}:plan_delivered_after_edit:${Date.now()}`,
+        recipientEmail: target.email,
+        memberName: target.memberName,
+        templateKey: 'plan_delivered',
+        assessmentNumber: target.assessmentNumber,
+        extraHtml: buildPlanDeliveredEmailHtml(target, baseUrl)
+      });
+    }
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      record: target,
+      state: {
+        ...state,
+        leads: buildSyncedLeads(state)
+      }
+    });
   });
 
   app.post('/api/assessments/:id/clarify', requireAdmin, async (req, res) => {
@@ -2104,6 +3002,849 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const fresh = createInitialState();
     await saveStore(fresh);
     res.json(fresh);
+  });
+
+  // =========================================================================
+  // ÁREA DO CLIENTE — Autenticação por Código de 6 dígitos (OTP por e-mail)
+  // =========================================================================
+  app.post('/api/client/request-code', async (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const emailNorm = rawEmail.toLowerCase();
+    if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+      res.status(400).json({ error: 'Informe um e-mail válido para receber seu código de acesso.' });
+      return;
+    }
+
+    const state = await loadStore();
+    if (!state.clientOtpCodes) state.clientOtpCodes = {};
+
+    const syncedLeads = buildSyncedLeads(state);
+    const matchedLead = syncedLeads.find(l => l.email.trim().toLowerCase() === emailNorm);
+    const matchedAssessment = state.assessments.find(a => a.email.trim().toLowerCase() === emailNorm);
+    const matchedDraft = Object.values(state.drafts || {}).find(
+      d => d.email.trim().toLowerCase() === emailNorm
+    );
+
+    const hasAccount = Boolean(matchedLead || matchedAssessment || matchedDraft);
+    const genericMsg =
+      'Se este e-mail possuir avaliação ou plano cadastrado no EmagreSLIM, enviamos um código de 6 dígitos para sua caixa de entrada.';
+
+    if (!hasAccount) {
+      res.json({ ok: true, message: genericMsg });
+      return;
+    }
+
+    const existingOtp = state.clientOtpCodes[emailNorm];
+    if (existingOtp && Date.now() - existingOtp.sentAt < 30_000) {
+      res.status(429).json({
+        error: 'Aguarde 30 segundos antes de solicitar um novo código.'
+      });
+      return;
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    state.clientOtpCodes[emailNorm] = {
+      codeHash: hashClientOtp(emailNorm, code),
+      expiresAt: Date.now() + 15 * 60 * 1000,
+      attempts: 0,
+      sentAt: Date.now()
+    };
+
+    const memberName =
+      matchedAssessment?.memberName || matchedDraft?.memberName || matchedLead?.memberName || 'Membro';
+
+    const otpHtml = `
+      <div style="margin: 20px 0; padding: 20px; background: #F9F8F4; border: 1px solid #d6d3d1; border-radius: 10px; text-align: center;">
+        <p style="font-size: 12px; color: #57534e; margin: 0 0 8px 0; text-transform: uppercase; letter-spacing: 1px;">
+          Código de Acesso (válido por 15 minutos)
+        </p>
+        <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #03422A; margin: 0; font-family: monospace;">
+          ${escapeHtml(code)}
+        </p>
+      </div>
+    `;
+
+    await enqueueIdempotentEmail(state, {
+      idempotencyKey: `client_otp:${emailNorm}:${Date.now()}`,
+      recipientEmail: emailNorm,
+      memberName,
+      templateKey: 'client_access_code',
+      extraHtml: otpHtml
+    });
+
+    await saveStore(state);
+    const isDevNoEmail = !isEmailProviderConfigured() && process.env.NODE_ENV !== 'production';
+    res.json({
+      ok: true,
+      message: genericMsg,
+      ...(isDevNoEmail ? { devPreviewCode: code } : {})
+    });
+  });
+
+  app.post('/api/client/verify-code', async (req, res) => {
+    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const emailNorm = rawEmail.toLowerCase();
+    const code = typeof req.body?.code === 'string' ? req.body.code.replace(/\D/g, '').trim() : '';
+
+    if (!emailNorm || code.length !== 6) {
+      res.status(400).json({ error: 'Informe seu e-mail e o código de 6 dígitos recebido.' });
+      return;
+    }
+
+    const state = await loadStore();
+    const record = state.clientOtpCodes?.[emailNorm];
+    if (!record) {
+      res.status(401).json({ error: 'Código inválido ou expirado. Solicite um novo código.' });
+      return;
+    }
+
+    if (Date.now() > record.expiresAt) {
+      delete state.clientOtpCodes![emailNorm];
+      await saveStore(state);
+      res.status(401).json({ error: 'Código expirado. Solicite um novo código por e-mail.' });
+      return;
+    }
+
+    if (record.attempts >= 5) {
+      delete state.clientOtpCodes![emailNorm];
+      await saveStore(state);
+      res
+        .status(429)
+        .json({ error: 'Muitas tentativas incorretas. Solicite um novo código por e-mail.' });
+      return;
+    }
+
+    const candidateHash = hashClientOtp(emailNorm, code);
+    const valid =
+      candidateHash.length === record.codeHash.length &&
+      crypto.timingSafeEqual(Buffer.from(candidateHash), Buffer.from(record.codeHash));
+
+    if (!valid) {
+      record.attempts += 1;
+      await saveStore(state);
+      res.status(401).json({ error: 'Código incorreto. Verifique o número enviado para seu e-mail.' });
+      return;
+    }
+
+    delete state.clientOtpCodes![emailNorm];
+    await saveStore(state);
+
+    const token = signClientToken(emailNorm);
+    res.json({ ok: true, token, email: emailNorm });
+  });
+
+  app.get('/api/client/portal', async (req, res) => {
+    const verifiedEmail = verifyClientToken(extractBearerToken(req));
+    if (!verifiedEmail) {
+      res.status(401).json({ error: 'Sessão expirada. Entre novamente com seu e-mail na Área do Cliente.' });
+      return;
+    }
+
+    const state = await loadStore();
+    let storeDirty = refreshMaturedCommissions(state);
+
+    const syncedLeads = buildSyncedLeads(state);
+    const latestLead = syncedLeads.find(l => l.email.trim().toLowerCase() === verifiedEmail) || null;
+    const assessments = (state.assessments || [])
+      .filter(a => a.email.trim().toLowerCase() === verifiedEmail)
+      .sort((a, b) => b.assessmentNumber - a.assessmentNumber);
+
+    const submittedOrderIds = new Set(assessments.map(a => a.orderId));
+    const approvedDrafts = Object.values(state.drafts || {}).filter(
+      d => d.email.trim().toLowerCase() === verifiedEmail && d.paymentStatus === 'approved'
+    );
+    const pendingDrafts = approvedDrafts
+      .filter(d => !submittedOrderIds.has(d.orderId))
+      .map(d => ({
+        orderId: d.orderId,
+        includeChaFit21D: Boolean(d.includeChaFit21D),
+        totalAmountBrl: d.totalAmountBrl ?? PLAN_PRICE_BRL,
+        updatedAt: d.updatedAt,
+        formData: d.formData || null
+      }));
+
+    const hasChaFit21D =
+      assessments.some(a => Boolean(a.includeChaFit21D)) ||
+      approvedDrafts.some(d => Boolean(d.includeChaFit21D));
+
+    const memberName =
+      assessments[0]?.memberName ||
+      pendingDrafts[0]?.formData?.memberName ||
+      latestLead?.memberName ||
+      'Membro EmagreSLIM';
+
+    const hasApprovedPurchase = assessments.length > 0 || approvedDrafts.length > 0;
+    let affiliatePayload: {
+      profile: AffiliateProfile;
+      referralLink: string;
+      balances: {
+        pendingHoldBrl: number;
+        availableBrl: number;
+        requestedBrl: number;
+        paidBrl: number;
+        cancelledBrl: number;
+      };
+      commissions: AffiliateCommission[];
+      payoutRequests: AffiliatePayoutRequest[];
+    } | null = null;
+
+    if (hasApprovedPurchase) {
+      const existed = Boolean(state.affiliates?.[verifiedEmail]);
+      const profile = ensureAffiliateProfile(state, verifiedEmail, memberName);
+      if (!existed) storeDirty = true;
+
+      const commissions = (state.commissions || []).filter(
+        c => c.affiliateEmail.trim().toLowerCase() === verifiedEmail
+      );
+      const payoutRequests = (state.payoutRequests || []).filter(
+        p => p.affiliateEmail.trim().toLowerCase() === verifiedEmail
+      );
+      const sumBy = (status: AffiliateCommission['status']) =>
+        Number(
+          commissions
+            .filter(c => c.status === status)
+            .reduce((acc, item) => acc + item.commissionBrl, 0)
+            .toFixed(2)
+        );
+
+      affiliatePayload = {
+        profile,
+        referralLink: `${resolvePublicBaseUrl(req)}/?ref=${profile.referralCode}`,
+        balances: {
+          pendingHoldBrl: sumBy('pending_hold'),
+          availableBrl: sumBy('available'),
+          requestedBrl: sumBy('requested'),
+          paidBrl: sumBy('paid'),
+          cancelledBrl: sumBy('cancelled_refund')
+        },
+        commissions,
+        payoutRequests
+      };
+    }
+
+    // Garantia de 7 dias (CDC): pedidos aprovados nos últimos 7 dias sem reembolso ativo
+    const refundRequests = (state.refundRequests || []).filter(
+      r => r.email.trim().toLowerCase() === verifiedEmail
+    );
+    const activeRefundOrders = new Set(
+      refundRequests.filter(r => r.status !== 'rejected').map(r => r.orderId)
+    );
+    const orderMap = new Map<
+      string,
+      { orderId: string; assessmentId?: string; purchasedAt: string; amountBrl: number }
+    >();
+    for (const d of approvedDrafts) {
+      orderMap.set(d.orderId, {
+        orderId: d.orderId,
+        purchasedAt: d.paidAt || d.updatedAt,
+        amountBrl: d.totalAmountBrl ?? computeOrderTotalBrl(Boolean(d.includeChaFit21D))
+      });
+    }
+    for (const a of assessments) {
+      if (!orderMap.has(a.orderId)) {
+        orderMap.set(a.orderId, {
+          orderId: a.orderId,
+          assessmentId: a.id,
+          purchasedAt: a.submittedAt,
+          amountBrl: a.totalAmountBrl ?? computeOrderTotalBrl(Boolean(a.includeChaFit21D))
+        });
+      } else {
+        orderMap.get(a.orderId)!.assessmentId = a.id;
+      }
+    }
+
+    const nowMs = Date.now();
+    const eligibleRefundOrders = Array.from(orderMap.values())
+      .map(item => {
+        const boughtMs = Date.parse(item.purchasedAt);
+        const expiresMs = Number.isFinite(boughtMs)
+          ? boughtMs + REFUND_GUARANTEE_DAYS * 86400 * 1000
+          : 0;
+        const daysLeft = Math.max(0, Math.ceil((expiresMs - nowMs) / 86400_000));
+        return {
+          ...item,
+          expiresAt: expiresMs ? new Date(expiresMs).toISOString() : '',
+          daysLeft,
+          withinWindow: expiresMs > nowMs,
+          alreadyRequested: activeRefundOrders.has(item.orderId)
+        };
+      })
+      .filter(item => item.withinWindow && !item.alreadyRequested);
+
+    if (storeDirty) {
+      await saveStore(state);
+    }
+
+    res.json({
+      email: verifiedEmail,
+      memberName,
+      latestLead,
+      assessments,
+      pendingDrafts,
+      hasChaFit21D,
+      affiliate: affiliatePayload,
+      refundRequests,
+      eligibleRefundOrders
+    });
+  });
+
+  // =========================================================================
+  // AFILIADOS (50% COMISSÃO · 10 DIAS CARÊNCIA · SAQUE PIX SEM VALOR MÍNIMO)
+  // =========================================================================
+  app.post('/api/client/affiliate/payout-info', async (req, res) => {
+    const verifiedEmail = verifyClientToken(extractBearerToken(req));
+    if (!verifiedEmail) {
+      res.status(401).json({ error: 'Sessão expirada. Entre novamente na Área do Cliente.' });
+      return;
+    }
+
+    const pixKeyType = req.body?.pixKeyType as PixKeyType;
+    const pixKey = typeof req.body?.pixKey === 'string' ? req.body.pixKey.trim() : '';
+    const holderName = typeof req.body?.holderName === 'string' ? req.body.holderName.trim() : '';
+    const holderCpf = typeof req.body?.holderCpf === 'string' ? req.body.holderCpf.trim() : '';
+
+    if (!['cpf', 'email', 'telefone', 'aleatoria'].includes(pixKeyType)) {
+      res.status(400).json({ error: 'Selecione um tipo de chave PIX válido.' });
+      return;
+    }
+    if (pixKey.length < 4 || holderName.length < 3 || holderCpf.replace(/\D/g, '').length < 11) {
+      res.status(400).json({
+        error: 'Preencha corretamente a chave PIX, o nome completo do titular e o CPF (11 dígitos).'
+      });
+      return;
+    }
+
+    const state = await loadStore();
+    const hasPurchase =
+      (state.assessments || []).some(a => a.email.trim().toLowerCase() === verifiedEmail) ||
+      Object.values(state.drafts || {}).some(
+        d => d.email.trim().toLowerCase() === verifiedEmail && d.paymentStatus === 'approved'
+      );
+
+    if (!hasPurchase) {
+      res.status(403).json({
+        error: 'O painel de afiliados é liberado automaticamente após a aquisição do Plano EmagreSLIM.'
+      });
+      return;
+    }
+
+    const profile = ensureAffiliateProfile(state, verifiedEmail, holderName);
+    profile.pixKeyType = pixKeyType;
+    profile.pixKey = pixKey;
+    profile.holderName = holderName;
+    profile.holderCpf = holderCpf;
+    profile.updatedAt = new Date().toISOString();
+
+    await saveStore(state);
+    res.json({ ok: true, profile });
+  });
+
+  app.post('/api/client/affiliate/withdraw', async (req, res) => {
+    const verifiedEmail = verifyClientToken(extractBearerToken(req));
+    if (!verifiedEmail) {
+      res.status(401).json({ error: 'Sessão expirada. Entre novamente na Área do Cliente.' });
+      return;
+    }
+
+    const state = await loadStore();
+    refreshMaturedCommissions(state);
+
+    const profile = state.affiliates?.[verifiedEmail];
+    if (!profile) {
+      res.status(403).json({ error: 'Perfil de afiliado não encontrado para esta conta.' });
+      return;
+    }
+
+    if (!profile.pixKeyType || !profile.pixKey || !profile.holderName || !profile.holderCpf) {
+      res.status(400).json({
+        error: 'Cadastre seus dados de recebimento (chave PIX, titular e CPF) antes de solicitar o saque.'
+      });
+      return;
+    }
+
+    const availableCommissions = (state.commissions || []).filter(
+      c => c.affiliateEmail.trim().toLowerCase() === verifiedEmail && c.status === 'available'
+    );
+    const totalBrl = Number(
+      availableCommissions.reduce((acc, c) => acc + c.commissionBrl, 0).toFixed(2)
+    );
+
+    // Sem valor mínimo: qualquer saldo disponível > R$ 0,00 pode ser sacado
+    if (availableCommissions.length === 0 || totalBrl <= 0) {
+      res.status(400).json({
+        error: 'Você ainda não possui comissões liberadas (após carência de 10 dias) para saque.'
+      });
+      return;
+    }
+
+    const payout: AffiliatePayoutRequest = {
+      id: `PAY-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
+      affiliateEmail: verifiedEmail,
+      affiliateName: profile.memberName,
+      referralCode: profile.referralCode,
+      amountBrl: totalBrl,
+      commissionIds: availableCommissions.map(c => c.id),
+      pixKeyType: profile.pixKeyType,
+      pixKey: profile.pixKey,
+      holderName: profile.holderName,
+      holderCpf: profile.holderCpf,
+      status: 'requested',
+      requestedAt: new Date().toISOString()
+    };
+
+    for (const c of availableCommissions) {
+      c.status = 'requested';
+      c.payoutRequestId = payout.id;
+    }
+
+    if (!state.payoutRequests) state.payoutRequests = [];
+    state.payoutRequests.unshift(payout);
+
+    await saveStore(state);
+    res.json({ ok: true, payout });
+  });
+
+  // =========================================================================
+  // GARANTIA DE 7 DIAS (CDC) — SOLICITAÇÃO DE REEMBOLSO PELO CLIENTE
+  // =========================================================================
+  app.post('/api/client/refund-request', async (req, res) => {
+    const verifiedEmail = verifyClientToken(extractBearerToken(req));
+    if (!verifiedEmail) {
+      res.status(401).json({ error: 'Sessão expirada. Entre novamente na Área do Cliente.' });
+      return;
+    }
+
+    const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!orderId || reason.length < 5) {
+      res.status(400).json({
+        error: 'Informe o pedido e um breve motivo (mínimo 5 caracteres) para registrar sua solicitação.'
+      });
+      return;
+    }
+
+    const state = await loadStore();
+    const draft = state.drafts?.[orderId];
+    const assessment = (state.assessments || []).find(a => a.orderId === orderId);
+
+    const ownerEmail = (draft?.email || assessment?.email || '').trim().toLowerCase();
+    if (!ownerEmail || ownerEmail !== verifiedEmail) {
+      res.status(403).json({ error: 'Pedido não pertence à conta autenticada.' });
+      return;
+    }
+
+    const purchasedAtStr = draft?.paidAt || draft?.updatedAt || assessment?.submittedAt || '';
+    const boughtMs = Date.parse(purchasedAtStr);
+    if (!Number.isFinite(boughtMs) || Date.now() - boughtMs > REFUND_GUARANTEE_DAYS * 86400 * 1000) {
+      res.status(400).json({
+        error: 'O prazo legal de garantia de 7 dias corridos para este pedido já foi encerrado.'
+      });
+      return;
+    }
+
+    if (!state.refundRequests) state.refundRequests = [];
+    const existing = state.refundRequests.find(
+      r => r.orderId === orderId && r.status !== 'rejected'
+    );
+    if (existing) {
+      res.status(409).json({ error: 'Já existe uma solicitação de reembolso registrada para este pedido.' });
+      return;
+    }
+
+    const amountBrl =
+      draft?.totalAmountBrl ??
+      assessment?.totalAmountBrl ??
+      computeOrderTotalBrl(Boolean(draft?.includeChaFit21D || assessment?.includeChaFit21D));
+
+    const refundRecord: RefundRequestRecord = {
+      id: `REF-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`,
+      orderId,
+      assessmentId: assessment?.id,
+      memberName: assessment?.memberName || draft?.memberName || 'Cliente',
+      email: verifiedEmail,
+      amountBrl,
+      reason: reason.slice(0, 400),
+      status: 'requested',
+      requestedAt: new Date().toISOString()
+    };
+
+    state.refundRequests.unshift(refundRecord);
+    // Cancela imediatamente a comissão de afiliado vinculada ao pedido reembolsado
+    cancelCommissionForOrder(
+      state,
+      orderId,
+      'Solicitação de reembolso dentro da garantia legal de 7 dias (CDC)'
+    );
+
+    recordSanitizedGtmEvent(state, 'refund_requested_7d', {
+      order_id: orderId,
+      amount_brl: amountBrl
+    });
+
+    await saveStore(state);
+    res.json({ ok: true, refundRequest: refundRecord });
+  });
+
+  // =========================================================================
+  // BLOG EMAGRESLIM — PÚBLICO E CMS ADMIN
+  // =========================================================================
+  app.get('/api/blog', async (_req, res) => {
+    const state = await loadStore();
+    const posts = (state.blogPosts || [])
+      .filter(p => p.status === 'published')
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''));
+    res.json({ posts });
+  });
+
+  app.get('/api/blog/:slug', async (req, res) => {
+    const slug = String(req.params.slug || '').trim().toLowerCase();
+    const state = await loadStore();
+    const post = (state.blogPosts || []).find(
+      p => p.slug.toLowerCase() === slug && p.status === 'published'
+    );
+    if (!post) {
+      res.status(404).json({ error: 'Artigo não encontrado.' });
+      return;
+    }
+    res.json({ post });
+  });
+
+  app.get('/api/admin/blog', requireAdmin, async (_req, res) => {
+    const state = await loadStore();
+    const posts = [...(state.blogPosts || [])].sort((a, b) =>
+      (b.updatedAt || b.publishedAt || '').localeCompare(a.updatedAt || a.publishedAt || '')
+    );
+    res.json({ posts });
+  });
+
+  app.post('/api/admin/blog', requireAdmin, async (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const category =
+      typeof req.body?.category === 'string' && req.body.category.trim()
+        ? req.body.category.trim().slice(0, 48)
+        : 'Nutrição na Prática';
+    const excerpt = typeof req.body?.excerpt === 'string' ? req.body.excerpt.trim() : '';
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    const authorName =
+      typeof req.body?.authorName === 'string' && req.body.authorName.trim()
+        ? req.body.authorName.trim().slice(0, 60)
+        : 'Equipe Clínica EmagreSLIM';
+    const status: 'published' | 'draft' = req.body?.status === 'draft' ? 'draft' : 'published';
+    const rawCover =
+      typeof req.body?.coverImageUrl === 'string' ? req.body.coverImageUrl.trim() : '';
+
+    if (title.length < 3 || content.length < 20) {
+      res.status(400).json({
+        error: 'Informe um título (mínimo 3 caracteres) e o conteúdo do artigo (mínimo 20 caracteres).'
+      });
+      return;
+    }
+
+    let coverImageUrl: string | undefined;
+    if (rawCover) {
+      const isSafeUrl =
+        rawCover.startsWith('https://') ||
+        rawCover.startsWith('http://') ||
+        rawCover.startsWith('/') ||
+        /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(rawCover);
+      if (!isSafeUrl) {
+        res.status(400).json({
+          error: 'Formato de imagem inválido. Envie JPG, PNG ou WebP, ou uma URL HTTPS válida.'
+        });
+        return;
+      }
+      if (rawCover.length > 650_000) {
+        res.status(400).json({
+          error: 'A imagem de capa excede o limite recomendado. Tente uma imagem menor.'
+        });
+        return;
+      }
+      coverImageUrl = rawCover;
+    }
+
+    const state = await loadStore();
+    if (!state.blogPosts) state.blogPosts = [];
+    const nowIso = new Date().toISOString();
+    const resolvedExcerpt =
+      excerpt || content.replace(/\s+/g, ' ').slice(0, 175) + (content.length > 175 ? '...' : '');
+
+    if (id) {
+      const idx = state.blogPosts.findIndex(p => p.id === id);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Artigo não encontrado para edição.' });
+        return;
+      }
+      const prev = state.blogPosts[idx];
+      const updated: BlogPost = {
+        ...prev,
+        title,
+        category,
+        excerpt: resolvedExcerpt,
+        content,
+        coverImageUrl,
+        authorName,
+        status,
+        updatedAt: nowIso
+      };
+      state.blogPosts[idx] = updated;
+      await saveStore(state);
+      res.json({ ok: true, post: updated, blogPosts: state.blogPosts });
+      return;
+    }
+
+    let slug = slugifyBlogTitle(title);
+    if (state.blogPosts.some(p => p.slug === slug)) {
+      slug = `${slug}-${Math.floor(100 + Math.random() * 899)}`;
+    }
+
+    const created: BlogPost = {
+      id: `POST-${Date.now()}`,
+      slug,
+      title,
+      category,
+      excerpt: resolvedExcerpt,
+      content,
+      coverImageUrl,
+      authorName,
+      status,
+      publishedAt: nowIso,
+      updatedAt: nowIso
+    };
+    state.blogPosts.unshift(created);
+    await saveStore(state);
+    res.json({ ok: true, post: created, blogPosts: state.blogPosts });
+  });
+
+  app.delete('/api/admin/blog/:id', requireAdmin, async (req, res) => {
+    const state = await loadStore();
+    const prevLen = (state.blogPosts || []).length;
+    state.blogPosts = (state.blogPosts || []).filter(p => p.id !== req.params.id);
+    if (state.blogPosts.length === prevLen) {
+      res.status(404).json({ error: 'Artigo não encontrado.' });
+      return;
+    }
+    await saveStore(state);
+    res.json({ ok: true, blogPosts: state.blogPosts });
+  });
+
+  // =========================================================================
+  // CUPONS DE DESCONTO — VALIDAÇÃO PÚBLICA E CRUD ADMIN
+  // =========================================================================
+  app.post('/api/coupons/validate', async (req, res) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const includeChaFit21D = req.body?.includeChaFit21D === true;
+    const state = await loadStore();
+    const result = validateCouponCode(state, code, includeChaFit21D);
+    if (!result.valid || !result.coupon) {
+      res.status(200).json({
+        valid: false,
+        baseTotalBrl: result.baseTotalBrl,
+        discountAmountBrl: 0,
+        finalTotalBrl: result.baseTotalBrl,
+        error: result.reason || 'Cupom inválido.'
+      });
+      return;
+    }
+
+    res.json({
+      valid: true,
+      code: result.coupon.code,
+      discountType: result.coupon.discountType,
+      discountValue: result.coupon.discountValue,
+      description: result.coupon.description || '',
+      baseTotalBrl: result.baseTotalBrl,
+      discountAmountBrl: result.discountAmountBrl,
+      finalTotalBrl: result.finalTotalBrl
+    });
+  });
+
+  app.post('/api/admin/coupons', requireAdmin, async (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const code =
+      typeof req.body?.code === 'string'
+        ? req.body.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '')
+        : '';
+    const discountType: 'percent' | 'fixed' = req.body?.discountType === 'fixed' ? 'fixed' : 'percent';
+    const discountValue = Number(req.body?.discountValue);
+    const active = req.body?.active !== false;
+    const maxUses =
+      req.body?.maxUses !== undefined && req.body?.maxUses !== '' && req.body?.maxUses !== null
+        ? Math.max(1, Math.round(Number(req.body.maxUses)))
+        : undefined;
+    const expiresAt =
+      typeof req.body?.expiresAt === 'string' && req.body.expiresAt.trim()
+        ? req.body.expiresAt.trim()
+        : undefined;
+    const description =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 140) : '';
+
+    if (code.length < 3 || code.length > 24) {
+      res.status(400).json({ error: 'O código do cupom deve ter entre 3 e 24 caracteres (letras/números).' });
+      return;
+    }
+    if (!Number.isFinite(discountValue) || discountValue <= 0) {
+      res.status(400).json({ error: 'Informe um valor de desconto válido.' });
+      return;
+    }
+    if (discountType === 'percent' && discountValue > 90) {
+      res.status(400).json({ error: 'Desconto percentual máximo permitido é 90%.' });
+      return;
+    }
+    if (discountType === 'fixed' && discountValue > 90) {
+      res.status(400).json({ error: 'Desconto fixo máximo permitido é R$ 90,00.' });
+      return;
+    }
+
+    const state = await loadStore();
+    if (!state.coupons) state.coupons = [];
+
+    if (id) {
+      const idx = state.coupons.findIndex(c => c.id === id);
+      if (idx < 0) {
+        res.status(404).json({ error: 'Cupom não encontrado.' });
+        return;
+      }
+      const duplicate = state.coupons.find(c => c.id !== id && c.code.toUpperCase() === code);
+      if (duplicate) {
+        res.status(409).json({ error: 'Já existe outro cupom com este código.' });
+        return;
+      }
+      const updated: CouponRecord = {
+        ...state.coupons[idx],
+        code,
+        discountType,
+        discountValue: Number(discountValue.toFixed(2)),
+        active,
+        maxUses,
+        expiresAt,
+        description
+      };
+      state.coupons[idx] = updated;
+      await saveStore(state);
+      res.json({ ok: true, coupon: updated, coupons: state.coupons });
+      return;
+    }
+
+    if (state.coupons.some(c => c.code.toUpperCase() === code)) {
+      res.status(409).json({ error: 'Já existe um cupom com este código.' });
+      return;
+    }
+
+    const created: CouponRecord = {
+      id: `CPN-${Date.now()}`,
+      code,
+      discountType,
+      discountValue: Number(discountValue.toFixed(2)),
+      active,
+      maxUses,
+      usesCount: 0,
+      expiresAt,
+      description,
+      createdAt: new Date().toISOString()
+    };
+    state.coupons.unshift(created);
+    await saveStore(state);
+    res.json({ ok: true, coupon: created, coupons: state.coupons });
+  });
+
+  app.delete('/api/admin/coupons/:id', requireAdmin, async (req, res) => {
+    const state = await loadStore();
+    const prevLen = (state.coupons || []).length;
+    state.coupons = (state.coupons || []).filter(c => c.id !== req.params.id);
+    if (state.coupons.length === prevLen) {
+      res.status(404).json({ error: 'Cupom não encontrado.' });
+      return;
+    }
+    await saveStore(state);
+    res.json({ ok: true, coupons: state.coupons });
+  });
+
+  // =========================================================================
+  // ADMIN — GESTÃO DE SAQUES PIX E REEMBOLSOS (GARANTIA 7 DIAS)
+  // =========================================================================
+  app.post('/api/admin/payouts/:id/status', requireAdmin, async (req, res) => {
+    const nextStatus = req.body?.status === 'paid' ? 'paid' : req.body?.status === 'rejected' ? 'rejected' : null;
+    const adminNote = typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+    if (!nextStatus) {
+      res.status(400).json({ error: 'Status inválido. Use "paid" ou "rejected".' });
+      return;
+    }
+
+    const state = await loadStore();
+    const payout = (state.payoutRequests || []).find(p => p.id === req.params.id);
+    if (!payout) {
+      res.status(404).json({ error: 'Solicitação de saque não encontrada.' });
+      return;
+    }
+    if (payout.status !== 'requested') {
+      res.status(409).json({ error: 'Esta solicitação de saque já foi processada.' });
+      return;
+    }
+
+    payout.status = nextStatus;
+    payout.processedAt = new Date().toISOString();
+    if (adminNote) payout.adminNote = adminNote;
+
+    const idSet = new Set(payout.commissionIds);
+    for (const c of state.commissions || []) {
+      if (idSet.has(c.id) && c.status !== 'cancelled_refund') {
+        if (nextStatus === 'paid') {
+          c.status = 'paid';
+        } else {
+          c.status = 'available';
+          c.payoutRequestId = undefined;
+        }
+      }
+    }
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      payout,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
+  });
+
+  app.post('/api/admin/refunds/:id/status', requireAdmin, async (req, res) => {
+    const nextStatus =
+      req.body?.status === 'approved_refunded'
+        ? 'approved_refunded'
+        : req.body?.status === 'rejected'
+          ? 'rejected'
+          : null;
+    const adminNote = typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 240) : '';
+    if (!nextStatus) {
+      res.status(400).json({ error: 'Status inválido. Use "approved_refunded" ou "rejected".' });
+      return;
+    }
+
+    const state = await loadStore();
+    const refund = (state.refundRequests || []).find(r => r.id === req.params.id);
+    if (!refund) {
+      res.status(404).json({ error: 'Solicitação de reembolso não encontrada.' });
+      return;
+    }
+
+    refund.status = nextStatus;
+    refund.processedAt = new Date().toISOString();
+    if (adminNote) refund.adminNote = adminNote;
+
+    if (nextStatus === 'approved_refunded') {
+      cancelCommissionForOrder(state, refund.orderId, 'Reembolso aprovado pela equipe EmagreSLIM');
+      const draft = state.drafts?.[refund.orderId];
+      if (draft) {
+        draft.paymentStatus = 'rejected';
+        draft.updatedAt = new Date().toISOString();
+      }
+    }
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      refund,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
   });
 
   return app;
