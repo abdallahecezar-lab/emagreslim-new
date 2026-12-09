@@ -5,6 +5,8 @@ export type AppTab =
   | 'lead_journey'
   | 'leads_crm'
   | 'nutritionist_panel'
+  | 'blog_cms'
+  | 'coupons_affiliates'
   | 'email_gtm_audit'
   | 'tech_architecture';
 
@@ -13,8 +15,13 @@ interface TopBarProps {
   onSelectTab: (tab: AppTab) => void;
   leadsCount: number;
   pendingReviewsCount: number;
+  pendingPayoutsAndRefundsCount?: number;
   emailCount: number;
   onStartFreeQuiz: () => void;
+  onOpenClientPortal: () => void;
+  onOpenBlog?: () => void;
+  isClientRoute: boolean;
+  isBlogRoute?: boolean;
   isAdminAuthenticated: boolean;
   onExitAdmin: () => void;
   onLogoClick: () => void;
@@ -25,15 +32,20 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectTab,
   leadsCount,
   pendingReviewsCount,
+  pendingPayoutsAndRefundsCount = 0,
   emailCount,
   onStartFreeQuiz,
+  onOpenClientPortal,
+  onOpenBlog,
+  isClientRoute,
+  isBlogRoute = false,
   isAdminAuthenticated,
   onExitAdmin,
   onLogoClick
 }) => {
   return (
     <header className="bg-white border-b border-stone-200 sticky top-0 z-30">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-6">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
         <button
           type="button"
           onClick={onLogoClick}
@@ -47,7 +59,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
 
         {isAdminAuthenticated && (
-          <nav className="flex items-center gap-6 overflow-x-auto no-scrollbar text-sm font-medium">
+          <nav className="flex items-center gap-5 overflow-x-auto no-scrollbar text-xs sm:text-sm font-medium">
             <button
               type="button"
               onClick={() => onSelectTab('lead_journey')}
@@ -57,7 +69,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   : 'border-transparent text-stone-500 hover:text-stone-900'
               }`}
             >
-              Avaliação e Plano
+              Avaliação
             </button>
 
             <button
@@ -86,6 +98,30 @@ export const TopBar: React.FC<TopBarProps> = ({
 
             <button
               type="button"
+              onClick={() => onSelectTab('blog_cms')}
+              className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'blog_cms'
+                  ? 'border-[#03422A] text-stone-900 font-semibold'
+                  : 'border-transparent text-stone-500 hover:text-stone-900'
+              }`}
+            >
+              Blog
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectTab('coupons_affiliates')}
+              className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                activeTab === 'coupons_affiliates'
+                  ? 'border-[#03422A] text-stone-900 font-semibold'
+                  : 'border-transparent text-stone-500 hover:text-stone-900'
+              }`}
+            >
+              Cupons e Afiliados{pendingPayoutsAndRefundsCount > 0 ? ` (${pendingPayoutsAndRefundsCount})` : ''}
+            </button>
+
+            <button
+              type="button"
               onClick={() => onSelectTab('email_gtm_audit')}
               className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                 activeTab === 'email_gtm_audit'
@@ -105,12 +141,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                   : 'border-transparent text-stone-500 hover:text-stone-900'
               }`}
             >
-              Arquitetura e Deploy
+              Arquitetura
             </button>
           </nav>
         )}
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           {isAdminAuthenticated ? (
             <button
               type="button"
@@ -120,13 +156,39 @@ export const TopBar: React.FC<TopBarProps> = ({
               Sair do Admin
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={onStartFreeQuiz}
-              className="px-4 py-2 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-            >
-              Avaliação Grátis
-            </button>
+            <>
+              {onOpenBlog && (
+                <button
+                  type="button"
+                  onClick={onOpenBlog}
+                  className={`px-3 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    isBlogRoute
+                      ? 'border-[#03422A] bg-[#03422A]/5 text-[#03422A]'
+                      : 'border-transparent hover:bg-stone-100 text-stone-700'
+                  }`}
+                >
+                  Blog
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenClientPortal}
+                className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  isClientRoute
+                    ? 'border-[#03422A] bg-[#03422A]/5 text-[#03422A]'
+                    : 'border-stone-200 hover:bg-stone-50 text-stone-700'
+                }`}
+              >
+                Área do Cliente
+              </button>
+              <button
+                type="button"
+                onClick={onStartFreeQuiz}
+                className="px-4 py-2 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                Avaliação Grátis
+              </button>
+            </>
           )}
         </div>
       </div>

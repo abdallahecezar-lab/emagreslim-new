@@ -14,7 +14,9 @@ import {
   MessageCircle,
   ShieldAlert,
   ShieldCheck,
-  Utensils
+  Tag,
+  Utensils,
+  X
 } from 'lucide-react';
 import { BARRIER_EXPLANATIONS } from '../shared/catalog';
 import {
@@ -52,23 +54,6 @@ const PROGRESS_BY_STEP: Record<number, number> = {
   12: 86,
   13: 93,
   14: 100
-};
-
-const STEP_NAME_BY_NUMBER: Record<number, string> = {
-  1: 'primeira_vez',
-  2: 'nome',
-  3: 'data_nascimento',
-  4: 'sexo',
-  5: 'altura',
-  6: 'peso_atual',
-  7: 'peso_meta',
-  8: 'rotina_diaria',
-  9: 'frequencia_exercicio',
-  10: 'tentativas_anteriores',
-  11: 'maior_dificuldade',
-  12: 'consumo_agua',
-  13: 'triagem_seguranca',
-  14: 'contato_whatsapp_email'
 };
 
 const DIFFICULTY_OPTIONS = [
@@ -206,7 +191,6 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     pushDataLayerEvent('free_mapping_step', {
       step_number: step,
       step_key: `step_${String(step).padStart(2, '0')}`,
-      step_name: STEP_NAME_BY_NUMBER[step] ?? `step_${step}`,
       total_steps: 14,
       progress_percent: progressPercent,
       funnel_stage: step <= 4 ? 'inicio_quiz' : step <= 10 ? 'meio_quiz' : 'final_quiz'
@@ -272,6 +256,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     }
 
     const sanity = evaluateDataSanityLock({
+      memberName: nameStr.trim() || formData.memberName,
+      whatsapp: whatsappStr,
       age: formData.age,
       heightCm: formData.heightCm,
       weightKg: formData.weightKg,
@@ -1503,7 +1489,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
 
 interface FreeResultOfferSectionProps {
   formData: AssessmentInput;
-  onApproveCheckout: (includeChaFit21D: boolean) => Promise<void>;
+  onApproveCheckout: (includeChaFit21D: boolean, couponCode?: string) => Promise<void>;
   onTrackGtm?: (eventName: string, meta?: Record<string, unknown>) => void;
   isSubmitting: boolean;
 }
@@ -1515,6 +1501,15 @@ function formatBrl(value: number): string {
   return value.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
+interface AppliedCouponState {
+  code: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  description?: string;
+  discountAmountBrl: number;
+  finalTotalBrl: number;
+}
+
 export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
   formData,
   onApproveCheckout,
@@ -1522,6 +1517,10 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
   isSubmitting
 }) => {
   const [includeChaFit21D, setIncludeChaFit21D] = useState(false);
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCouponState | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [couponLoading, setCouponLoading] = useState(false);
   const offerTrackedRef = React.useRef(false);
 
   useEffect(() => {
@@ -1532,9 +1531,50 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
 
   const barrier = BARRIER_EXPLANATIONS[formData.freePrimaryBarrier] || BARRIER_EXPLANATIONS.fome_noturna_tarde;
   const analysis = computeFreeMappingAnalysis(formData);
-  const totalAmountBrl = includeChaFit21D
+  const baseTotalBrl = includeChaFit21D
     ? Number((PLAN_PRICE_BRL + CHAFIT_PRICE_BRL).toFixed(2))
     : PLAN_PRICE_BRL;
+  const totalAmountBrl = appliedCoupon ? appliedCoupon.finalTotalBrl : baseTotalBrl;
+
+  const validateCouponAgainstApi = async (codeToCheck: string, withChaFit: boolean) => {
+    const clean = codeToCheck.trim().toUpperCase();
+    if (!clean) {
+      setCouponError('Digite o código do cupom para aplicar.');
+      return;
+    }
+    setCouponLoading(true);
+    setCouponError(null);
+    try {
+      const res = await fetch('/api/coupons/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: clean, includeChaFit21D: withChaFit })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.valid) {
+        setAppliedCoupon(null);
+        setCouponError(data.error || 'Cupom inválido ou expirado.');
+        return;
+      }
+      setAppliedCoupon({
+        code: data.code,
+        discountType: data.discountType,
+        discountValue: data.discountValue,
+        description: data.description,
+        discountAmountBrl: data.discountAmountBrl,
+        finalTotalBrl: data.finalTotalBrl
+      });
+      setCouponInput(data.code);
+      onTrackGtm?.('coupon_applied', {
+        discount_brl: data.discountAmountBrl,
+        final_amount_brl: data.finalTotalBrl
+      });
+    } catch {
+      setCouponError('Não foi possível validar o cupom agora. Tente novamente.');
+    } finally {
+      setCouponLoading(false);
+    }
+  };
 
   const w1 = Math.round(analysis.idealWaterMl * 0.15);
   const w2 = Math.round(analysis.idealWaterMl * 0.3);
@@ -1567,6 +1607,9 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
   const handleToggleOrderBump = () => {
     const next = !includeChaFit21D;
     setIncludeChaFit21D(next);
+    if (appliedCoupon) {
+      void validateCouponAgainstApi(appliedCoupon.code, next);
+    }
     onTrackGtm?.('select_order_bump', {
       product: 'chafit_21d',
       selected: next,
@@ -1870,6 +1913,66 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
           </p>
         </div>
 
+        {/* CAMPO DE CUPOM DE DESCONTO */}
+        <div className="p-4 rounded-xl bg-white/10 border border-emerald-700/60 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-100">
+            <Tag className="w-3.5 h-3.5 text-[#A3E635]" />
+            <span>Possui um cupom de desconto?</span>
+          </div>
+          {appliedCoupon ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-emerald-950/60 border border-[#A3E635]/40 text-xs">
+              <div className="space-y-0.5">
+                <p className="font-semibold text-[#A3E635]">
+                  Cupom {appliedCoupon.code} aplicado (-{formatBrl(appliedCoupon.discountAmountBrl)})
+                </p>
+                {appliedCoupon.description && (
+                  <p className="text-[11px] text-emerald-100/80">{appliedCoupon.description}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setAppliedCoupon(null);
+                  setCouponInput('');
+                  setCouponError(null);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+              >
+                <X className="w-3 h-3" />
+                <span>Remover</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={couponInput}
+                onChange={e => {
+                  setCouponError(null);
+                  setCouponInput(e.target.value.toUpperCase());
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void validateCouponAgainstApi(couponInput, includeChaFit21D);
+                  }
+                }}
+                placeholder="Digite seu código (ex.: BEMVINDO10)"
+                className="flex-1 px-3.5 py-2.5 rounded-lg bg-white text-stone-900 placeholder:text-stone-400 text-xs font-semibold uppercase tracking-wide focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={couponLoading || !couponInput.trim()}
+                onClick={() => void validateCouponAgainstApi(couponInput, includeChaFit21D)}
+                className="px-4 py-2.5 rounded-lg bg-[#73AF04] hover:bg-[#5E9103] disabled:opacity-60 text-white text-xs font-semibold shrink-0 transition-colors"
+              >
+                {couponLoading ? 'Validando...' : 'Aplicar cupom'}
+              </button>
+            </div>
+          )}
+          {couponError && <p className="text-xs text-amber-200 font-medium">{couponError}</p>}
+        </div>
+
         {/* RESUMO TRANSPARENTE + CTA FINAL */}
         <div className="pt-2 border-t border-emerald-800 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
           <div className="space-y-1 text-xs sm:text-sm">
@@ -1883,8 +1986,19 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
                 <strong>{formatBrl(CHAFIT_PRICE_BRL)}</strong>
               </div>
             )}
+            {appliedCoupon && (
+              <div className="flex items-center gap-3 text-[#A3E635] tabular-nums">
+                <span>Desconto ({appliedCoupon.code}):</span>
+                <strong>- {formatBrl(appliedCoupon.discountAmountBrl)}</strong>
+              </div>
+            )}
             <div className="flex items-baseline gap-2.5 pt-1 text-white tabular-nums">
               <span className="text-xs text-emerald-200">Total (pagamento único):</span>
+              {appliedCoupon && (
+                <span className="text-sm text-emerald-200/70 line-through">
+                  {formatBrl(baseTotalBrl)}
+                </span>
+              )}
               <span className="text-2xl font-serif font-semibold">{formatBrl(totalAmountBrl)}</span>
             </div>
           </div>
@@ -1893,7 +2007,7 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
             <button
               type="button"
               disabled={isSubmitting}
-              onClick={() => onApproveCheckout(includeChaFit21D)}
+              onClick={() => onApproveCheckout(includeChaFit21D, appliedCoupon?.code)}
               className="w-full sm:w-auto px-7 py-4 rounded-xl bg-white text-[#03422A] hover:bg-emerald-50 text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60 shrink-0"
             >
               <CreditCard className="w-4 h-4 shrink-0" />
@@ -1905,7 +2019,7 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
               <ArrowRight className="w-4 h-4 shrink-0" />
             </button>
             <p className="text-[11px] text-emerald-200/85">
-              Pagamento seguro via Mercado Pago · Acesso imediato após confirmação
+              Pagamento seguro via Mercado Pago · Garantia legal de 7 dias · Acesso imediato
             </p>
           </div>
         </div>

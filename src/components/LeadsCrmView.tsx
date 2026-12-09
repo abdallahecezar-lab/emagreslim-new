@@ -1,19 +1,27 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardList,
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Mail,
   MessageCircle,
   Search,
   Users
 } from 'lucide-react';
 import { BARRIER_EXPLANATIONS } from '../shared/catalog';
-import type { LeadRecord, LeadStage } from '../shared/types';
+import type { AssessmentRecord, LeadRecord, LeadStage } from '../shared/types';
+import { exportAssessmentAnswersPdf } from '../utils/pdfExport';
 
 interface LeadsCrmViewProps {
   leads: LeadRecord[];
+  assessments?: AssessmentRecord[];
+  onOpenAssessment?: (assessmentId: string) => void;
 }
 
 const STAGE_LABELS: Record<LeadStage, { label: string; colorClass: string }> = {
@@ -68,10 +76,26 @@ function formatDateTimePt(iso: string): string {
   }
 }
 
-export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({ leads }) => {
+export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
+  leads,
+  assessments = [],
+  onOpenAssessment
+}) => {
   const [search, setSearch] = useState('');
   const [stageFilter, setStageFilter] = useState<'all' | LeadStage>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
+
+  const assessmentByEmail = useMemo(() => {
+    const map = new Map<string, AssessmentRecord>();
+    for (const asm of assessments) {
+      const key = asm.email.trim().toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, asm);
+      }
+    }
+    return map;
+  }, [assessments]);
 
   const counts = useMemo(() => {
     const free = leads.filter(l => l.stage === 'lead_gratuito').length;
@@ -264,88 +288,243 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({ leads }) => {
                 {filteredLeads.map(lead => {
                   const stageMeta = STAGE_LABELS[lead.stage] || STAGE_LABELS.lead_gratuito;
                   const waHref = buildWhatsappHref(lead.whatsapp, lead.memberName);
-                  const barrierTitle =
-                    BARRIER_EXPLANATIONS[lead.primaryBarrier]?.title || lead.primaryBarrier || '—';
+                  const barrierInfo = BARRIER_EXPLANATIONS[lead.primaryBarrier];
+                  const barrierTitle = barrierInfo?.title || lead.primaryBarrier || '—';
+                  const matchedAsm = assessmentByEmail.get(lead.email.trim().toLowerCase());
+                  const isExpanded = expandedLeadId === lead.id;
 
                   return (
-                    <tr key={lead.id} className="hover:bg-stone-50/70 align-top">
-                      <td className="py-3 px-3">
-                        <p className="font-semibold text-stone-900">{lead.memberName}</p>
-                        <p className="text-[11px] text-stone-500 tabular-nums mt-0.5">
-                          {formatDateTimePt(lead.updatedAt)}
-                        </p>
-                      </td>
-
-                      <td className="py-3 px-3 space-y-1">
-                        <p className="text-stone-800 flex items-center gap-1.5">
-                          <Mail className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-                          <span>{lead.email}</span>
-                        </p>
-                        <p className="text-stone-700 tabular-nums flex items-center gap-1.5">
-                          <MessageCircle className="w-3.5 h-3.5 text-[#03422A] shrink-0" />
-                          <span>{lead.whatsapp || 'Não informado'}</span>
-                        </p>
-                      </td>
-
-                      <td className="py-3 px-3 space-y-0.5">
-                        {lead.weightKg > 0 ? (
-                          <p className="font-medium text-stone-800 tabular-nums">
-                            {lead.weightKg} kg → {lead.targetWeightKg} kg
-                            {lead.age > 0 ? ` · ${lead.age} anos` : ''}
+                    <React.Fragment key={lead.id}>
+                      <tr className="hover:bg-stone-50/70 align-top">
+                        <td className="py-3 px-3">
+                          <p className="font-semibold text-stone-900">{lead.memberName}</p>
+                          <p className="text-[11px] text-stone-500 tabular-nums mt-0.5">
+                            {formatDateTimePt(lead.updatedAt)}
                           </p>
-                        ) : (
-                          <p className="text-stone-500">—</p>
-                        )}
-                        <p className="text-[11px] text-stone-500 max-w-xs truncate" title={barrierTitle}>
-                          {barrierTitle}
-                        </p>
-                      </td>
+                        </td>
 
-                      <td className="py-3 px-3">
-                        <p className={`font-semibold ${stageMeta.colorClass}`}>
-                          {stageMeta.label}
-                        </p>
-                        {lead.orderId && (
-                          <p className="text-[11px] font-mono text-stone-500 tabular-nums mt-0.5">
-                            {lead.orderId}
+                        <td className="py-3 px-3 space-y-1">
+                          <p className="text-stone-800 flex items-center gap-1.5">
+                            <Mail className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                            <span>{lead.email}</span>
                           </p>
-                        )}
-                      </td>
+                          <p className="text-stone-700 tabular-nums flex items-center gap-1.5">
+                            <MessageCircle className="w-3.5 h-3.5 text-[#03422A] shrink-0" />
+                            <span>{lead.whatsapp || 'Não informado'}</span>
+                          </p>
+                        </td>
 
-                      <td className="py-3 px-3 text-right">
-                        <div className="inline-flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleCopyEmail(lead.id, lead.email)}
-                            className="px-2.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 font-medium inline-flex items-center gap-1 whitespace-nowrap"
-                          >
-                            {copiedId === lead.id ? (
-                              <>
-                                <Check className="w-3.5 h-3.5 text-[#03422A]" />
-                                <span>Copiado</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="w-3.5 h-3.5" />
-                                <span>Copiar e-mail</span>
-                              </>
-                            )}
-                          </button>
-
-                          {waHref && (
-                            <a
-                              href={waHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                            >
-                              <span>WhatsApp</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
+                        <td className="py-3 px-3 space-y-0.5">
+                          {lead.weightKg > 0 ? (
+                            <p className="font-medium text-stone-800 tabular-nums">
+                              {lead.weightKg} kg → {lead.targetWeightKg} kg
+                              {lead.age > 0 ? ` · ${lead.age} anos` : ''}
+                            </p>
+                          ) : (
+                            <p className="text-stone-500">—</p>
                           )}
-                        </div>
-                      </td>
-                    </tr>
+                          <p className="text-[11px] text-stone-500 max-w-xs truncate" title={barrierTitle}>
+                            {barrierTitle}
+                          </p>
+                        </td>
+
+                        <td className="py-3 px-3">
+                          <p className={`font-semibold ${stageMeta.colorClass}`}>
+                            {stageMeta.label}
+                          </p>
+                          {lead.orderId && (
+                            <p className="text-[11px] font-mono text-stone-500 tabular-nums mt-0.5">
+                              {lead.orderId}
+                            </p>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-3 text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedLeadId(isExpanded ? null : lead.id)
+                              }
+                              className={`px-2.5 py-1.5 rounded-lg border font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                                isExpanded
+                                  ? 'border-[#03422A] bg-[#03422A]/10 text-[#03422A]'
+                                  : 'border-stone-200 hover:bg-stone-100 text-stone-700'
+                              }`}
+                            >
+                              <ClipboardList className="w-3.5 h-3.5" />
+                              <span>Ver Respostas</span>
+                              {isExpanded ? (
+                                <ChevronUp className="w-3 h-3" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3" />
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleCopyEmail(lead.id, lead.email)}
+                              className="px-2.5 py-1.5 rounded-lg border border-stone-200 hover:bg-stone-100 text-stone-700 font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              {copiedId === lead.id ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                  <span>Copiado</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>Copiar e-mail</span>
+                                </>
+                              )}
+                            </button>
+
+                            {waHref && (
+                              <a
+                                href={waHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <span>WhatsApp</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-[#F9F8F4]">
+                          <td colSpan={5} className="px-4 py-4">
+                            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                              <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-2">
+                                <h4 className="font-serif font-semibold text-sm text-stone-900">
+                                  Respostas da Avaliação Gratuita
+                                </h4>
+                                <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-stone-700 tabular-nums">
+                                  <p>
+                                    <strong>Sexo:</strong>{' '}
+                                    {lead.sex === 'masculino' ? 'Masculino' : 'Feminino'}
+                                  </p>
+                                  <p>
+                                    <strong>Idade:</strong> {lead.age > 0 ? `${lead.age} anos` : '—'}
+                                  </p>
+                                  <p>
+                                    <strong>Altura:</strong>{' '}
+                                    {lead.heightCm > 0 ? `${lead.heightCm} cm` : '—'}
+                                  </p>
+                                  <p>
+                                    <strong>Peso → Meta:</strong>{' '}
+                                    {lead.weightKg > 0
+                                      ? `${lead.weightKg} kg → ${lead.targetWeightKg} kg`
+                                      : '—'}
+                                  </p>
+                                  <p>
+                                    <strong>Cadastrado em:</strong> {formatDateTimePt(lead.createdAt)}
+                                  </p>
+                                  <p>
+                                    <strong>Valor pago:</strong>{' '}
+                                    {typeof lead.totalAmountBrl === 'number'
+                                      ? lead.totalAmountBrl.toLocaleString('pt-BR', {
+                                          style: 'currency',
+                                          currency: 'BRL'
+                                        })
+                                      : 'Ainda gratuito'}
+                                  </p>
+                                </div>
+                                <div className="pt-2 border-t border-stone-200 space-y-1 text-xs">
+                                  <p className="text-stone-800">
+                                    <strong>Principal dificuldade declarada:</strong> {barrierTitle}
+                                  </p>
+                                  {barrierInfo?.text && (
+                                    <p className="text-stone-500 leading-relaxed">
+                                      {barrierInfo.text}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                                    Avaliação Clínica Completa (Paga)
+                                  </h4>
+                                  {matchedAsm && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => exportAssessmentAnswersPdf(matchedAsm)}
+                                        className="px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold inline-flex items-center gap-1 text-[11px]"
+                                      >
+                                        <FileText className="w-3 h-3" />
+                                        <span>Baixar PDF Respostas</span>
+                                      </button>
+                                      {onOpenAssessment && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenAssessment(matchedAsm.id)}
+                                          className="px-2.5 py-1 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 text-[11px]"
+                                        >
+                                          <span>Abrir Prontuário Completo</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                {matchedAsm ? (
+                                  <div className="space-y-1.5 text-xs text-stone-700">
+                                    {matchedAsm.unusualDataFlags &&
+                                      matchedAsm.unusualDataFlags.length > 0 && (
+                                        <p className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-1.5 font-medium">
+                                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                          <span>
+                                            Retido para conferência: {matchedAsm.unusualDataFlags.join(' · ')}
+                                          </span>
+                                        </p>
+                                      )}
+                                    <p className="tabular-nums">
+                                      <strong>Prontuário:</strong> {matchedAsm.id} ·{' '}
+                                      {matchedAsm.input.journeyType === 'reassessment'
+                                        ? 'Reavaliação'
+                                        : '1ª Avaliação'}{' '}
+                                      · <strong>Água:</strong> {matchedAsm.input.waterIntakeLiters} L/dia ·{' '}
+                                      <strong>Treino:</strong> {matchedAsm.input.exerciseMinutesPerWeek} min/sem
+                                    </p>
+                                    <p>
+                                      <strong>Medicamentos:</strong>{' '}
+                                      {matchedAsm.input.medications || 'Nenhum'} ·{' '}
+                                      <strong>Alergias:</strong> {matchedAsm.input.allergies || 'Nenhuma'}
+                                    </p>
+                                    <p>
+                                      <strong>Padrão / Pico de fome:</strong>{' '}
+                                      {matchedAsm.input.dietaryPreference} · {matchedAsm.input.hungerPeakTime}
+                                    </p>
+                                    <p>
+                                      <strong>Mantém:</strong> {matchedAsm.input.keepFoods || '—'} ·{' '}
+                                      <strong>Evita:</strong> {matchedAsm.input.avoidFoods || '—'}
+                                    </p>
+                                    {matchedAsm.input.reassessmentFeedback && (
+                                      <p className="text-[#03422A] pt-1">
+                                        <strong>Reavaliação:</strong> Adesão{' '}
+                                        {matchedAsm.input.reassessmentFeedback.adherenceScore}/5 · Satisfação{' '}
+                                        {matchedAsm.input.reassessmentFeedback.satisfactionScore}/5 · Dificuldade{' '}
+                                        {matchedAsm.input.reassessmentFeedback.difficultyScore}/5
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <p className="text-xs text-stone-500 leading-relaxed">
+                                    Este cadastro ainda não concluiu o questionário clínico completo pós-pagamento. Assim que concluir, todas as respostas detalhadas e o PDF do prontuário aparecerão aqui.
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>

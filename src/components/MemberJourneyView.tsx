@@ -53,7 +53,7 @@ interface MemberJourneyViewProps {
   currentEvaluation: AssessmentRecord | null;
   onLoadPreset: (presetKey: string) => void;
   onCompleteFreeMapping: () => Promise<void>;
-  onApproveCheckout: (includeChaFit21D: boolean) => Promise<void>;
+  onApproveCheckout: (includeChaFit21D: boolean, couponCode?: string) => Promise<void>;
   onPurchaseChaFitUpsell: (orderId: string, assessmentId?: string) => Promise<void>;
   onDownloadChaFitEbook: (orderId: string, assessmentId?: string) => Promise<void>;
   onVerifyEmail: () => Promise<void>;
@@ -114,7 +114,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
     onNewFreeQuizSession?.();
     if (preselectedBarrier) {
       setFormData(prev => ({ ...prev, freePrimaryBarrier: preselectedBarrier }));
-      onTrackGtm('cta_start_free_mapping', { source: 'hero_barrier_card', barrier: preselectedBarrier });
+      onTrackGtm('cta_start_free_mapping', { source: 'hero_card' });
     } else {
       onTrackGtm('cta_start_free_mapping', { source: 'landing_cta' });
     }
@@ -321,18 +321,27 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
               </div>
 
               <div className="bg-white rounded-xl p-5 border border-amber-200 space-y-2.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-rose-800">
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-900">
                   <Lock className="w-4 h-4" />
-                  <span>Bloqueio de Segurança Clínico Ativo</span>
+                  <span>
+                    {currentEvaluation.unusualDataFlags && currentEvaluation.unusualDataFlags.length > 0
+                      ? 'Conferência de Dados em Andamento'
+                      : 'Bloqueio de Segurança Clínico Ativo'}
+                  </span>
                 </div>
-                <p className="text-xs text-stone-600">{currentEvaluation.engineResult.blockedMessage}</p>
-                <ul className="space-y-1 text-xs text-stone-700 list-disc list-inside pt-1">
-                  {currentEvaluation.engineResult.triggers.map((t, idx) => (
-                    <li key={idx}>
-                      <strong>{t.group}:</strong> {t.reason}
-                    </li>
-                  ))}
-                </ul>
+                <p className="text-xs text-stone-700 leading-relaxed">
+                  {currentEvaluation.engineResult.blockedMessage}
+                </p>
+                {(!currentEvaluation.unusualDataFlags ||
+                  currentEvaluation.unusualDataFlags.length === 0) && (
+                  <ul className="space-y-1 text-xs text-stone-700 list-disc list-inside pt-1">
+                    {currentEvaluation.engineResult.triggers.map((t, idx) => (
+                      <li key={idx}>
+                        <strong>{t.group}:</strong> {t.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           )}

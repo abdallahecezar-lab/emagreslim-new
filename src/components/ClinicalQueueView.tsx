@@ -1,14 +1,25 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Clock,
+  Download,
+  Edit3,
+  FileText,
   Mail,
+  Save,
   Search,
   Send,
   ShieldAlert
 } from 'lucide-react';
+import { computeFreeMappingAnalysis } from '../shared/clinicalEngine';
 import type { AssessmentRecord } from '../shared/types';
+import {
+  exportAssessmentAnswersPdf,
+  exportAssessmentPlanPdf,
+  exportFreeMappingPdf
+} from '../utils/pdfExport';
 
 interface ClinicalQueueViewProps {
   assessments: AssessmentRecord[];
@@ -27,6 +38,10 @@ interface ClinicalQueueViewProps {
       nutritionistClinicalNote: string;
     }
   ) => Promise<void>;
+  onUpdatePatientInput: (
+    assessmentId: string,
+    payload: Record<string, unknown>
+  ) => Promise<void>;
 }
 
 const DEFAULT_MANUAL_PLAN = `• Café da Manhã (06:30): 1 Pão francês (50g · TACO Cód. 72) + 2 Ovos cozidos (90g · TACO Cód. 475) + Café sem açúcar.
@@ -41,9 +56,11 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   setSelectedReviewId,
   nowTick,
   onSendClarification,
-  onApproveAndRelease
+  onApproveAndRelease,
+  onUpdatePatientInput
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'completed'>('all');
+  const [detailTab, setDetailTab] = useState<'decision' | 'answers' | 'edit'>('decision');
   const [searchQuery, setSearchQuery] = useState('');
   const [clarificationText, setClarificationText] = useState('');
   const [crn, setCrn] = useState('CRN-3 00000');
@@ -52,6 +69,24 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   const [manualWaterMl, setManualWaterMl] = useState(2800);
   const [manualPlanText, setManualPlanText] = useState(DEFAULT_MANUAL_PLAN);
   const [clinicalNote, setClinicalNote] = useState('');
+
+  // Estado de edição de cadastro (correção de erros de digitação / dados incomuns)
+  const [editMemberName, setEditMemberName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editWhatsapp, setEditWhatsapp] = useState('');
+  const [editSex, setEditSex] = useState<'feminino' | 'masculino'>('feminino');
+  const [editAge, setEditAge] = useState('');
+  const [editWeightKg, setEditWeightKg] = useState('');
+  const [editHeightCm, setEditHeightCm] = useState('');
+  const [editTargetWeightKg, setEditTargetWeightKg] = useState('');
+  const [editExerciseMin, setEditExerciseMin] = useState('');
+  const [editWaterLiters, setEditWaterLiters] = useState('');
+  const [editMedications, setEditMedications] = useState('');
+  const [editAllergies, setEditAllergies] = useState('');
+  const [editKeepFoods, setEditKeepFoods] = useState('');
+  const [editAvoidFoods, setEditAvoidFoods] = useState('');
+  const [releaseIfEligible, setReleaseIfEligible] = useState(true);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const filteredAssessments = useMemo(() => {
     return assessments.filter(item => {
@@ -77,6 +112,54 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
     () => assessments.find(a => a.id === selectedReviewId) || filteredAssessments[0] || assessments[0],
     [assessments, filteredAssessments, selectedReviewId]
   );
+
+  useEffect(() => {
+    if (!selectedAssessment) return;
+    const inp = selectedAssessment.input;
+    setEditMemberName(inp.memberName || '');
+    setEditEmail(inp.email || '');
+    setEditWhatsapp(inp.whatsapp || '');
+    setEditSex(inp.sex === 'masculino' ? 'masculino' : 'feminino');
+    setEditAge(String(inp.age ?? ''));
+    setEditWeightKg(String(inp.weightKg ?? ''));
+    setEditHeightCm(String(inp.heightCm ?? ''));
+    setEditTargetWeightKg(String(inp.targetWeightKg ?? ''));
+    setEditExerciseMin(String(inp.exerciseMinutesPerWeek ?? 0));
+    setEditWaterLiters(String(inp.waterIntakeLiters ?? 2));
+    setEditMedications(inp.medications || '');
+    setEditAllergies(inp.allergies || '');
+    setEditKeepFoods(inp.keepFoods || '');
+    setEditAvoidFoods(inp.avoidFoods || '');
+    setReleaseIfEligible(true);
+  }, [selectedAssessment?.id, selectedAssessment?.editedByAdminAt]);
+
+  const handleSavePatientEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedAssessment) return;
+    setIsSavingEdit(true);
+    try {
+      await onUpdatePatientInput(selectedAssessment.id, {
+        memberName: editMemberName.trim(),
+        email: editEmail.trim(),
+        whatsapp: editWhatsapp.trim(),
+        sex: editSex,
+        age: Number(editAge),
+        weightKg: Number(editWeightKg),
+        heightCm: Number(editHeightCm),
+        targetWeightKg: Number(editTargetWeightKg),
+        exerciseMinutesPerWeek: Number(editExerciseMin),
+        waterIntakeLiters: Number(editWaterLiters),
+        medications: editMedications.trim(),
+        allergies: editAllergies.trim(),
+        keepFoods: editKeepFoods.trim(),
+        avoidFoods: editAvoidFoods.trim(),
+        releaseIfEligible
+      });
+      setDetailTab('decision');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const getSlaCountdown = (slaDueAtIso: string) => {
     const diffMs = new Date(slaDueAtIso).getTime() - nowTick;
@@ -199,6 +282,17 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                       {item.email}
                     </p>
 
+                    {item.unusualDataFlags && item.unusualDataFlags.length > 0 && (
+                      <p
+                        className={`text-[11px] font-semibold flex items-center gap-1 ${
+                          selected ? 'text-amber-300' : 'text-rose-700'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Dados incomuns · conferir digitação</span>
+                      </p>
+                    )}
+
                     {(item.status === 'awaiting_review' || item.status === 'awaiting_member_clarification') && (
                       <div
                         className={`pt-2 border-t text-[11px] font-medium flex items-center gap-1.5 tabular-nums ${
@@ -246,6 +340,495 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
               )}
             </div>
 
+            {selectedAssessment.unusualDataFlags && selectedAssessment.unusualDataFlags.length > 0 && (
+              <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3 text-xs text-amber-950">
+                <div className="space-y-1.5">
+                  <p className="font-semibold text-amber-900 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Cadastro retido por valores incomuns / possível erro de digitação</span>
+                  </p>
+                  <ul className="list-disc list-inside space-y-0.5 text-amber-900">
+                    {selectedAssessment.unusualDataFlags.map((flag, i) => (
+                      <li key={i}>{flag}</li>
+                    ))}
+                  </ul>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('edit')}
+                  className="px-3.5 py-2 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-semibold flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Corrigir Dados</span>
+                </button>
+              </div>
+            )}
+
+            {/* Ações rápidas de PDF + Abas do Prontuário */}
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-[#F9F8F4] border border-stone-200 rounded-xl p-3">
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-stone-200 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('decision')}
+                  className={`px-3 py-1.5 rounded-md font-semibold transition-colors ${
+                    detailTab === 'decision'
+                      ? 'bg-[#03422A] text-white'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  Prontuário e Decisão
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('answers')}
+                  className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 transition-colors ${
+                    detailTab === 'answers'
+                      ? 'bg-[#03422A] text-white'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <ClipboardList className="w-3.5 h-3.5" />
+                  <span>Todas as Respostas</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDetailTab('edit')}
+                  className={`px-3 py-1.5 rounded-md font-semibold flex items-center gap-1.5 transition-colors ${
+                    detailTab === 'edit'
+                      ? 'bg-[#03422A] text-white'
+                      : 'text-stone-600 hover:text-stone-900'
+                  }`}
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>Editar Dados</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => exportAssessmentAnswersPdf(selectedAssessment)}
+                  className="px-3 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>PDF das Respostas</span>
+                </button>
+
+                {selectedAssessment.engineResult.prescription && (
+                  <button
+                    type="button"
+                    onClick={() => exportAssessmentPlanPdf(selectedAssessment)}
+                    className="px-3 py-1.5 rounded-lg border border-[#03422A] text-[#03422A] hover:bg-[#03422A]/5 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>PDF da Dieta</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportFreeMappingPdf(
+                      selectedAssessment.input,
+                      computeFreeMappingAnalysis(selectedAssessment.input)
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>PDF Avaliação Inicial</span>
+                </button>
+              </div>
+            </div>
+
+            {detailTab === 'answers' ? (
+              <div className="space-y-4 text-xs text-stone-700">
+                {/* 1. Identificação & Antropometria */}
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2">
+                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                    1. Identificação, Jornada e Antropometria
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 tabular-nums">
+                    <p><strong>Tipo de jornada:</strong> {selectedAssessment.input.journeyType === 'reassessment' ? 'Reavaliação Pós-Dieta' : 'Primeira Avaliação'}</p>
+                    <p><strong>WhatsApp:</strong> {selectedAssessment.input.whatsapp || 'Não informado'}</p>
+                    <p><strong>Sexo biológico:</strong> {selectedAssessment.input.sex === 'feminino' ? 'Feminino' : 'Masculino'}</p>
+                    <p><strong>Idade:</strong> {selectedAssessment.input.age} anos</p>
+                    <p><strong>Peso atual / Meta:</strong> {selectedAssessment.input.weightKg} kg → {selectedAssessment.input.targetWeightKg} kg</p>
+                    <p><strong>Altura / IMC:</strong> {selectedAssessment.input.heightCm} cm · IMC {selectedAssessment.engineResult.anthropometry.bmi ?? 'N/D'} kg/m²</p>
+                    <p><strong>Evolução recente do peso:</strong> {selectedAssessment.input.recentWeightChange}</p>
+                    <p><strong>Foco principal:</strong> {selectedAssessment.input.goalDescription || 'Não informado'}</p>
+                  </div>
+                </div>
+
+                {/* 2. Feedback de Reavaliação (quando aplicável) */}
+                {selectedAssessment.input.reassessmentFeedback && (
+                  <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2.5">
+                    <h4 className="font-serif font-semibold text-sm text-[#03422A]">
+                      2. Feedback da Dieta Anterior (Reavaliação Individualizada)
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
+                      <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
+                        <span className="text-[11px] text-stone-500 block">Adesão à dieta</span>
+                        <strong className="text-base text-[#03422A]">
+                          {selectedAssessment.input.reassessmentFeedback.adherenceScore} / 5
+                        </strong>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
+                        <span className="text-[11px] text-stone-500 block">Satisfação com resultados</span>
+                        <strong className="text-base text-[#03422A]">
+                          {selectedAssessment.input.reassessmentFeedback.satisfactionScore} / 5
+                        </strong>
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
+                        <span className="text-[11px] text-stone-500 block">Grau de dificuldade</span>
+                        <strong className="text-base text-[#03422A]">
+                          {selectedAssessment.input.reassessmentFeedback.difficultyScore} / 5
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="space-y-1.5 pt-1">
+                      {typeof selectedAssessment.input.reassessmentFeedback.previousWeightKg === 'number' && (
+                        <p className="tabular-nums">
+                          <strong>Peso do ciclo anterior:</strong> {selectedAssessment.input.reassessmentFeedback.previousWeightKg} kg
+                          {' '}({(selectedAssessment.input.weightKg - selectedAssessment.input.reassessmentFeedback.previousWeightKg).toFixed(1)} kg de variação)
+                        </p>
+                      )}
+                      <p>
+                        <strong>Refeição mais fácil:</strong> {selectedAssessment.input.reassessmentFeedback.easiestMeal}
+                      </p>
+                      <p>
+                        <strong>Por que foi mais fácil:</strong>{' '}
+                        {selectedAssessment.input.reassessmentFeedback.easiestMealReasons.join(' · ') || 'Não detalhado'}
+                      </p>
+                      <p>
+                        <strong>Refeição mais difícil:</strong> {selectedAssessment.input.reassessmentFeedback.hardestMeal}
+                      </p>
+                      <p>
+                        <strong>Por que foi mais difícil:</strong>{' '}
+                        {selectedAssessment.input.reassessmentFeedback.hardestMealReasons.join(' · ') || 'Não detalhado'}
+                      </p>
+                      <p>
+                        <strong>Alteração na rotina de treinos:</strong> {selectedAssessment.input.reassessmentFeedback.trainingChange}
+                        {selectedAssessment.input.reassessmentFeedback.routineNotes
+                          ? ` — ${selectedAssessment.input.reassessmentFeedback.routineNotes}`
+                          : ''}
+                      </p>
+                      {selectedAssessment.input.reassessmentFeedback.panBarrierProgress && (
+                        <p>
+                          <strong>Evolução da barreira PAN:</strong>{' '}
+                          {selectedAssessment.input.reassessmentFeedback.panBarrierProgress}
+                        </p>
+                      )}
+                      {selectedAssessment.input.reassessmentFeedback.weekendAdherence && (
+                        <p>
+                          <strong>Adesão nos finais de semana:</strong>{' '}
+                          {selectedAssessment.input.reassessmentFeedback.weekendAdherence}
+                        </p>
+                      )}
+                      {(selectedAssessment.input.reassessmentFeedback.hungerLevelScore ||
+                        selectedAssessment.input.reassessmentFeedback.energySleepScore) && (
+                        <p className="tabular-nums">
+                          <strong>Sinais fisiológicos:</strong>{' '}
+                          Saciedade/fome {selectedAssessment.input.reassessmentFeedback.hungerLevelScore ?? '—'}/5 · Energia e sono {selectedAssessment.input.reassessmentFeedback.energySleepScore ?? '—'}/5
+                        </p>
+                      )}
+                      {selectedAssessment.input.reassessmentFeedback.bowelHydrationStatus && (
+                        <p>
+                          <strong>Intestino e hidratação:</strong>{' '}
+                          {selectedAssessment.input.reassessmentFeedback.bowelHydrationStatus}
+                        </p>
+                      )}
+                      {selectedAssessment.input.reassessmentFeedback.bodyMeasuresProgress && (
+                        <p>
+                          <strong>Medidas e sinais fora da balança:</strong>{' '}
+                          {selectedAssessment.input.reassessmentFeedback.bodyMeasuresProgress}
+                        </p>
+                      )}
+                      {selectedAssessment.input.reassessmentFeedback.substitutionsUsed && (
+                        <p>
+                          <strong>Uso das substituições equivalentes:</strong>{' '}
+                          {selectedAssessment.input.reassessmentFeedback.substitutionsUsed}
+                        </p>
+                      )}
+                      {selectedAssessment.input.reassessmentFeedback.newClinicalChanges && (
+                        <p className="text-rose-800 font-semibold">
+                          <strong>Novas alterações clínicas / exames / medicações:</strong> SIM
+                          {selectedAssessment.input.reassessmentFeedback.newClinicalChangesNotes
+                            ? ` — ${selectedAssessment.input.reassessmentFeedback.newClinicalChangesNotes}`
+                            : ''}
+                        </p>
+                      )}
+                      {selectedAssessment.engineResult.prescription?.reassessmentStrategySummary && (
+                        <p className="pt-1 text-[#03422A] font-medium">
+                          <strong>Estratégia calibrada pelo motor:</strong>{' '}
+                          {selectedAssessment.engineResult.prescription.reassessmentStrategySummary}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 3. Saúde, Condições e Medicamentos */}
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                    3. Histórico Clínico, Medicamentos e Alergias
+                  </h4>
+                  <p><strong>Condições declaradas:</strong> {(selectedAssessment.input.healthConditions || []).join(', ') || 'nenhuma'}</p>
+                  <p><strong>Gestante/lactante:</strong> {selectedAssessment.input.pregnantOrBreastfeeding ? 'Sim' : 'Não'} · <strong>Bariátrica:</strong> {selectedAssessment.input.bariatricHistory ? 'Sim' : 'Não'} · <strong>Restrição hídrica:</strong> {selectedAssessment.input.fluidRestriction ? 'Sim' : 'Não'}</p>
+                  <p><strong>Sinais de urgência aguda:</strong> {selectedAssessment.input.emergencySymptoms ? 'SIM (encaminhamento médico imediato)' : 'Não'}</p>
+                  <p><strong>Medicamentos/suplementos:</strong> {selectedAssessment.input.medications || 'Nenhum'} (Dose desconhecida: {selectedAssessment.input.unknownMedicationDose ? 'Sim' : 'Não'})</p>
+                  <p><strong>Alergias:</strong> {selectedAssessment.input.allergies || 'Nenhuma'} (Gravidade desconhecida: {selectedAssessment.input.allergySeverityUnknown ? 'Sim' : 'Não'})</p>
+                  <p><strong>Intolerâncias:</strong> {selectedAssessment.input.intolerances || 'Nenhuma'}</p>
+                </div>
+
+                {/* 4. Rotina, Sono, Treino e Estrutura */}
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                    4. Rotina, Sono, Treinos e Estrutura Prática
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 tabular-nums">
+                    <p><strong>Acorda / Dorme:</strong> {selectedAssessment.input.wakeTime} / {selectedAssessment.input.sleepTime} (Sono: {selectedAssessment.input.sleepQuality || 'N/D'} · {selectedAssessment.input.shiftWorker ? 'Turnos' : 'Fixo'})</p>
+                    <p><strong>Atividade no trabalho:</strong> {selectedAssessment.input.workActivityLevel}</p>
+                    <p><strong>Treino semanal:</strong> {selectedAssessment.input.exerciseMinutesPerWeek} min/sem</p>
+                    <p><strong>Ingestão de água:</strong> {selectedAssessment.input.waterIntakeLiters} L/dia</p>
+                    <p><strong>Refeições por dia:</strong> {selectedAssessment.input.preferredMealCount} refeições</p>
+                    <p><strong>Padrão alimentar:</strong> {selectedAssessment.input.dietaryPreference}</p>
+                    <p><strong>Locais de refeição:</strong> {(selectedAssessment.input.mealLocations || []).join(', ')}</p>
+                    <p><strong>Geladeira / Micro-ondas:</strong> {selectedAssessment.input.hasFridge ? 'Sim' : 'Não'} / {selectedAssessment.input.hasMicrowave ? 'Sim' : 'Não'}</p>
+                    <p><strong>Quem cozinha / Tempo:</strong> {selectedAssessment.input.whoCooks} ({selectedAssessment.input.cookingTimeAvailable})</p>
+                    <p><strong>Prioridade econômica:</strong> {selectedAssessment.input.budgetPriority ? 'Sim' : 'Não'}</p>
+                  </div>
+                </div>
+
+                {/* 5. Comportamento Alimentar e Preferências */}
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                    5. Comportamento, Preferências e Histórico
+                  </h4>
+                  <p><strong>Barreira inicial (Quiz Grátis):</strong> {selectedAssessment.input.freePrimaryBarrier || 'Não informada'}</p>
+                  <p><strong>Pico de fome / Contexto:</strong> {selectedAssessment.input.hungerPeakTime} — {selectedAssessment.input.hungerCauseContext || 'Sem detalhe adicional'}</p>
+                  <p><strong>Perda de controle / Compensação:</strong> {selectedAssessment.input.lossOfControlFrequency} / {selectedAssessment.input.purgingOrCompensation ? 'Com compensação' : 'Sem compensação'}</p>
+                  <p><strong>Finais de semana:</strong> {selectedAssessment.input.weekendChanges || 'Não informado'}</p>
+                  <p><strong>Alimentos que FAZ QUESTÃO de manter:</strong> {selectedAssessment.input.keepFoods || 'Não especificado'}</p>
+                  <p><strong>Alimentos que NÃO come / evita:</strong> {selectedAssessment.input.avoidFoods || 'Não especificado'}</p>
+                  <p><strong>Tentativas anteriores:</strong> {selectedAssessment.input.previousAttempts || 'Não informado'}</p>
+                  <p><strong>O que dificultaria o plano:</strong> {selectedAssessment.input.whatWouldMakeHard || 'Não informado'}</p>
+                  <p><strong>Mudança possível na Semana 1:</strong> {selectedAssessment.input.firstWeekChange || 'Não informado'}</p>
+                </div>
+              </div>
+            ) : detailTab === 'edit' ? (
+              <form onSubmit={handleSavePatientEdit} className="space-y-5 text-xs">
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-serif font-semibold text-sm text-stone-900">
+                      Corrigir Cadastro e Recalcular Plano Clínico
+                    </h4>
+                    {selectedAssessment.editedByAdminAt && (
+                      <span className="text-[11px] font-mono text-stone-500 tabular-nums">
+                        Última edição: {new Date(selectedAssessment.editedByAdminAt).toLocaleString('pt-BR')}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-stone-600 leading-relaxed">
+                    Use esta aba para corrigir erros de digitação confirmados com o cliente (ex: peso, altura, idade, água ou contato). Ao salvar, o motor clínico EmagreSLIM recalcula automaticamente TMB, calorias, proteínas e cardápio.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Nome completo</label>
+                    <input
+                      type="text"
+                      required
+                      value={editMemberName}
+                      onChange={e => setEditMemberName(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">E-mail</label>
+                    <input
+                      type="email"
+                      required
+                      value={editEmail}
+                      onChange={e => setEditEmail(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">WhatsApp</label>
+                    <input
+                      type="text"
+                      value={editWhatsapp}
+                      onChange={e => setEditWhatsapp(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Sexo biológico</label>
+                    <select
+                      value={editSex}
+                      onChange={e => setEditSex(e.target.value as 'feminino' | 'masculino')}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    >
+                      <option value="feminino">Feminino</option>
+                      <option value="masculino">Masculino</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Idade (anos)</label>
+                    <input
+                      type="number"
+                      min={18}
+                      max={100}
+                      required
+                      value={editAge}
+                      onChange={e => setEditAge(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Altura (cm)</label>
+                    <input
+                      type="number"
+                      min={120}
+                      max={230}
+                      required
+                      value={editHeightCm}
+                      onChange={e => setEditHeightCm(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Peso atual (kg)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={35}
+                      max={280}
+                      required
+                      value={editWeightKg}
+                      onChange={e => setEditWeightKg(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Meta de peso (kg)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={35}
+                      max={250}
+                      required
+                      value={editTargetWeightKg}
+                      onChange={e => setEditTargetWeightKg(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Exercício (min/semana)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1200}
+                      required
+                      value={editExerciseMin}
+                      onChange={e => setEditExerciseMin(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Água atual (L/dia)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0.2}
+                      max={8}
+                      required
+                      value={editWaterLiters}
+                      onChange={e => setEditWaterLiters(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Medicamentos / Suplementos</label>
+                    <input
+                      type="text"
+                      value={editMedications}
+                      onChange={e => setEditMedications(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Alergias declaradas</label>
+                    <input
+                      type="text"
+                      value={editAllergies}
+                      onChange={e => setEditAllergies(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Alimentos que faz questão de manter</label>
+                    <input
+                      type="text"
+                      value={editKeepFoods}
+                      onChange={e => setEditKeepFoods(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Alimentos que evita / não come</label>
+                    <input
+                      type="text"
+                      value={editAvoidFoods}
+                      onChange={e => setEditAvoidFoods(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={releaseIfEligible}
+                    onChange={e => setReleaseIfEligible(e.target.checked)}
+                    className="mt-0.5 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+                  />
+                  <span className="text-stone-800 leading-relaxed">
+                    <strong>Liberar plano e enviar por e-mail automaticamente se ficar elegível</strong> (se ainda houver agravantes clínicos ou valores fora de faixa, permanecerá na fila de revisão).
+                  </span>
+                </label>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setDetailTab('decision')}
+                    className="px-4 py-2.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSavingEdit}
+                    className="px-5 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold flex items-center gap-2 disabled:opacity-60"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{isSavingEdit ? 'Recalculando...' : 'Salvar Alterações e Recalcular Plano'}</span>
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <>
             {/* Gatilhos de Agravantes */}
             {selectedAssessment.engineResult.triggers.length > 0 && (
               <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 space-y-2 text-xs text-rose-950">
@@ -426,6 +1009,8 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+              </>
             )}
           </div>
         ) : null}
