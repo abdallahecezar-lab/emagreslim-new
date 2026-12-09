@@ -687,8 +687,8 @@ function paintWarmPageBackground(doc: jsPDF) {
 export function exportFreeMappingPdf(
   input: AssessmentInput,
   analysis: FreeMappingAnalysis,
-  barrierTitle: string,
-  barrierText: string
+  barrierTitle: string = input.freePrimaryBarrier || 'Barreira nutricional principal',
+  barrierText: string = 'Estratégia estruturada pelo método EmagreSLIM para combinar saciedade, rotina real e déficit sustentável sem dietas extremas.'
 ): void {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -1604,3 +1604,225 @@ export function exportAssessmentPlanPdf(evaluation: AssessmentRecord): void {
     .replace(/^_|_$/g, '');
   doc.save(`EmagreSLIM_Plano_${safeName || evaluation.id}.pdf`);
 }
+
+export function exportAssessmentAnswersPdf(evaluation: AssessmentRecord): void {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 15;
+  const maxWidth = pageWidth - margin * 2;
+  const input = evaluation.input;
+  const rf = input.reassessmentFeedback;
+
+  paintWarmPageBackground(doc);
+  drawBrandedCoverHeader(
+    doc,
+    pageWidth,
+    margin,
+    input.journeyType === 'reassessment'
+      ? `Prontuário de Reavaliação #${evaluation.assessmentNumber}`
+      : `Prontuário da Avaliação Completa #${evaluation.assessmentNumber}`,
+    `Membro: ${evaluation.memberName} (${evaluation.email})`,
+    `Protocolo ${evaluation.id} · Pedido ${evaluation.orderId} · Enviado em ${evaluation.submittedAt}`
+  );
+
+  let y = 49;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y + neededMm <= pageHeight - 18) return;
+    doc.addPage();
+    paintWarmPageBackground(doc);
+    doc.setFillColor(3, 66, 42);
+    doc.rect(0, 0, pageWidth, 12, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(255, 255, 255);
+    doc.text(
+      `EMAGRESLIM · Prontuário de Respostas — ${evaluation.memberName} (${evaluation.id})`,
+      margin,
+      8
+    );
+    y = 20;
+  };
+
+  const drawSectionHeading = (title: string) => {
+    ensureSpace(12);
+    doc.setFillColor(3, 66, 42);
+    doc.roundedRect(margin, y, maxWidth, 7.5, 1.8, 1.8, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.2);
+    doc.setTextColor(255, 255, 255);
+    doc.text(title, margin + 4, y + 5.2);
+    y += 10.5;
+  };
+
+  const drawQaRow = (label: string, value: string) => {
+    const cleanVal = value && value.trim() ? value.trim() : 'Não informado';
+    const labelLines = measureWrappedLines(doc, `${label}:`, maxWidth - 8, 'bold', 8.3);
+    const valLines = measureWrappedLines(doc, cleanVal, maxWidth - 8, 'normal', 8.4);
+    const boxH = 5.5 + labelLines.length * 3.8 + valLines.length * 4.0;
+    ensureSpace(boxH + 2);
+
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(231, 229, 228);
+    doc.roundedRect(margin, y, maxWidth, boxH, 2, 2, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.3);
+    doc.setTextColor(3, 66, 42);
+    doc.text(labelLines, margin + 4, y + 4.4);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.4);
+    doc.setTextColor(41, 37, 36);
+    doc.text(valLines, margin + 4, y + 4.4 + labelLines.length * 3.8 + 0.8);
+    y += boxH + 2.2;
+  };
+
+  // 1. Identificação & Antropometria
+  drawSectionHeading('1. Identificação, Contato e Antropometria');
+  drawQaRow(
+    'Perfil e Contato',
+    `${input.memberName} · E-mail: ${input.email} · WhatsApp: ${input.whatsapp || 'Não informado'} · Tipo: ${
+      input.journeyType === 'reassessment' ? 'Reavaliação Pós-Ciclo' : 'Primeira Avaliação'
+    }`
+  );
+  drawQaRow(
+    'Medidas Corporais',
+    `Sexo: ${input.sex} · Idade: ${input.age} anos · Altura: ${input.heightCm} cm · Peso atual: ${input.weightKg} kg · Meta: ${input.targetWeightKg} kg · IMC: ${
+      evaluation.engineResult.anthropometry.bmi ?? 'N/D'
+    } kg/m²`
+  );
+  drawQaRow(
+    'Evolução e Foco',
+    `Evolução recente do peso: ${input.recentWeightChange} · Objetivo: ${input.goalDescription || 'Não informado'} · Prazo/evento: ${input.deadlineEvent || 'Sem prazo específico'}`
+  );
+
+  // 2. Bloco Exclusivo de Reavaliação Pós-Dieta (quando existir)
+  if (rf) {
+    drawSectionHeading('2. Feedback Estruturado da Reavaliação Pós-Ciclo');
+    drawQaRow(
+      'Notas do Ciclo Anterior (Escala 1 a 5)',
+      `Adesão à dieta: ${rf.adherenceScore}/5 · Satisfação com resultados: ${rf.satisfactionScore}/5 · Grau de dificuldade: ${rf.difficultyScore}/5${
+        rf.previousWeightKg ? ` · Peso no ciclo anterior: ${rf.previousWeightKg} kg` : ''
+      }`
+    );
+    drawQaRow(
+      'Refeição MAIS FÁCIL e Motivos',
+      `${rf.easiestMeal} — Motivos: ${rf.easiestMealReasons.length > 0 ? rf.easiestMealReasons.join(' | ') : 'Não especificado'}`
+    );
+    drawQaRow(
+      'Refeição MAIS DIFÍCIL e Motivos',
+      `${rf.hardestMeal} — Motivos: ${rf.hardestMealReasons.length > 0 ? rf.hardestMealReasons.join(' | ') : 'Não especificado'}`
+    );
+    drawQaRow(
+      'Mudança na Rotina de Treinos e Observações',
+      `Treino: ${rf.trainingChange.replace(/_/g, ' ')} (${input.exerciseMinutesPerWeek} min/sem)${
+        rf.routineNotes ? ` · Obs.: ${rf.routineNotes}` : ''
+      }`
+    );
+    if (evaluation.engineResult.prescription?.reassessmentStrategySummary) {
+      drawQaRow(
+        'Calibração Aplicada pelo Motor Clínico',
+        evaluation.engineResult.prescription.reassessmentStrategySummary
+      );
+    }
+  }
+
+  // 3. Saúde, Medicamentos e Segurança Clínica
+  drawSectionHeading(rf ? '3. Triagem Clínica, Saúde e Medicamentos' : '2. Triagem Clínica, Saúde e Medicamentos');
+  drawQaRow(
+    'Condições de Saúde Declaradas',
+    `${(input.healthConditions || ['nenhuma']).join(', ')} · Gestação/Amamentação: ${
+      input.pregnantOrBreastfeeding ? 'Sim' : 'Não'
+    } · Bariátrica: ${input.bariatricHistory ? 'Sim' : 'Não'} · Restrição hídrica: ${
+      input.fluidRestriction ? 'Sim' : 'Não'
+    }`
+  );
+  drawQaRow(
+    'Medicamentos e Alergias',
+    `Medicamentos: ${input.medications || 'Nenhum'} (dose desconhecida: ${
+      input.unknownMedicationDose ? 'Sim' : 'Não'
+    }) · Alergias: ${input.allergies || 'Nenhuma'} · Intolerâncias: ${input.intolerances || 'Nenhuma'}`
+  );
+
+  // 4. Rotina, Treinos e Estrutura
+  drawSectionHeading(rf ? '4. Rotina Diária, Sono, Hidratação e Estrutura' : '3. Rotina Diária, Sono, Hidratação e Estrutura');
+  drawQaRow(
+    'Horários, Sono e Trabalho',
+    `Acorda: ${input.wakeTime} · Dorme: ${input.sleepTime} · Turno alternado: ${
+      input.shiftWorker ? 'Sim' : 'Não'
+    } · Qualidade do sono: ${input.sleepQuality} · Trabalho: ${input.workActivityLevel}`
+  );
+  drawQaRow(
+    'Exercício, Água e Intestino',
+    `Treino: ${input.exerciseType || 'Não informado'} (${input.exerciseMinutesPerWeek} min/sem) · Água atual: ${input.waterIntakeLiters} L/dia · Intestino: ${input.bowelFunction}`
+  );
+  drawQaRow(
+    'Cozinha, Locais e Orçamento',
+    `Locais: ${(input.mealLocations || []).join(', ')} · Geladeira fora de casa: ${
+      input.hasFridge ? 'Sim' : 'Não'
+    } · Micro-ondas: ${input.hasMicrowave ? 'Sim' : 'Não'} · Quem cozinha: ${input.whoCooks} · Tempo: ${
+      input.cookingTimeAvailable
+    } · Prioridade econômica: ${input.budgetPriority ? 'Sim' : 'Não'}`
+  );
+
+  // 5. Preferências e Comportamento Alimentar
+  drawSectionHeading(rf ? '5. Preferências e Comportamento Alimentar' : '4. Preferências e Comportamento Alimentar');
+  drawQaRow(
+    'Estrutura e Fome',
+    `Padrão: ${input.dietaryPreference} · Refeições/dia: ${input.preferredMealCount} · Pico de fome: ${input.hungerPeakTime} · Contexto da fome: ${
+      input.hungerCauseContext || 'Não informado'
+    }`
+  );
+  drawQaRow(
+    'Comportamento e Finais de Semana',
+    `Perda de controle: ${input.lossOfControlFrequency} · Compensação: ${
+      input.purgingOrCompensation ? 'Sim' : 'Não'
+    } · Finais de semana: ${input.weekendChanges || 'Não informado'}`
+  );
+  drawQaRow(
+    'Alimentos (Manter vs. Evitar)',
+    `Manter na dieta: ${input.keepFoods || 'Sem preferência específica'} · Evitar/não gosta: ${
+      input.avoidFoods || 'Nenhuma restrição adicional'
+    }`
+  );
+  drawQaRow(
+    'Histórico e Acordo Semana 1',
+    `Tentativas anteriores: ${input.previousAttempts || 'Não informado'} · O que dificultaria: ${
+      input.whatWouldMakeHard || 'Não informado'
+    } · Primeira mudança: ${input.firstWeekChange || 'Não informado'}`
+  );
+
+  // 6. Resultado do Motor & PAN
+  drawSectionHeading(rf ? '6. Triagem do Motor Clínico e Metas' : '5. Triagem do Motor Clínico e Metas');
+  drawQaRow(
+    'Status e Gatilhos',
+    `Status: ${evaluation.status} · Barreira PAN: ${evaluation.engineResult.pan.primaryBarrier}${
+      evaluation.engineResult.triggers.length > 0
+        ? ` · Gatilhos: ${evaluation.engineResult.triggers.map(t => `${t.group}: ${t.reason}`).join(' | ')}`
+        : ' · Sem gatilhos de bloqueio clínico.'
+    }`
+  );
+  if (evaluation.engineResult.prescription) {
+    const rx = evaluation.engineResult.prescription;
+    drawQaRow(
+      'Prescrição Calculada',
+      `Meta: ${rx.targetKcal} kcal/dia · Proteína: ${rx.macros.proteinG}g (${rx.macros.proteinPerKg} g/kg) · Carbo: ${rx.macros.carbsG}g · Gordura: ${rx.macros.fatG}g · Água: ${rx.waterTargetMl} ml/dia · Equação: ${rx.equationUsed}`
+    );
+  }
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    drawPageFooter(doc, p, totalPages, margin);
+  }
+
+  const safeName = evaluation.memberName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  doc.save(`EmagreSLIM_Respostas_${safeName || evaluation.id}.pdf`);
+}
+

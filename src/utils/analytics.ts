@@ -11,6 +11,17 @@ export interface MetaBrowserContext {
   eventSourceUrl?: string;
 }
 
+const PRODUCTION_TRACKING_HOSTS = new Set(['emagreslim.com.br', 'www.emagreslim.com.br']);
+
+export function isProductionTrackingAllowed(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  const path = (window.location.pathname || '/').toLowerCase();
+  if (!PRODUCTION_TRACKING_HOSTS.has(host)) return false;
+  if (path.startsWith('/admin') || path.startsWith('/cliente')) return false;
+  return true;
+}
+
 function readCookie(name: string): string | undefined {
   if (typeof document === 'undefined') return undefined;
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -35,7 +46,7 @@ export function getMetaBrowserContext(): MetaBrowserContext {
   return {
     ...(fbp ? { fbp } : {}),
     ...(fbc ? { fbc } : {}),
-    eventSourceUrl: window.location.href
+    eventSourceUrl: `${window.location.origin}${window.location.pathname}`
   };
 }
 
@@ -48,8 +59,8 @@ export function createMetaEventId(prefix: string): string {
 }
 
 function mirrorToMetaPixel(eventName: string, params: Record<string, unknown>): void {
+  if (!isProductionTrackingAllowed()) return;
   if (typeof window === 'undefined' || typeof window.fbq !== 'function') return;
-  if (window.location.pathname.startsWith('/admin')) return;
 
   const eventId = typeof params.event_id === 'string' && params.event_id ? params.event_id : undefined;
   const eventOpts = eventId ? { eventID: eventId } : undefined;
@@ -57,10 +68,10 @@ function mirrorToMetaPixel(eventName: string, params: Record<string, unknown>): 
   try {
     switch (eventName) {
       case 'free_mapping_step': {
+        // Apenas metadados neutros de progresso — sem rótulos semânticos de saúde/antropometria
         window.fbq('trackCustom', 'QuizStep', {
           step_number: params.step_number,
           step_key: params.step_key,
-          step_name: params.step_name,
           progress_percent: params.progress_percent,
           funnel_stage: params.funnel_stage
         });
@@ -99,6 +110,23 @@ function mirrorToMetaPixel(eventName: string, params: Record<string, unknown>): 
             ? ['emagreslim-avaliacao-completa', 'emagreslim-chafit-21d']
             : ['emagreslim-avaliacao-completa'],
           num_items: withChaFit ? 2 : 1
+        };
+        if (eventOpts) {
+          window.fbq('track', 'InitiateCheckout', payload, eventOpts);
+        } else {
+          window.fbq('track', 'InitiateCheckout', payload);
+        }
+        break;
+      }
+      case 'begin_upsell_chafit': {
+        const val = typeof params.value === 'number' ? params.value : 27.9;
+        const payload = {
+          value: val,
+          currency: 'BRL',
+          content_name: 'Guia Digital ChaFit 21D',
+          content_type: 'product',
+          content_ids: ['emagreslim-chafit-21d'],
+          num_items: 1
         };
         if (eventOpts) {
           window.fbq('track', 'InitiateCheckout', payload, eventOpts);
@@ -152,7 +180,7 @@ export function pushDataLayerEvent(
   eventName: string,
   params: Record<string, unknown> = {}
 ): void {
-  if (typeof window === 'undefined') return;
+  if (!isProductionTrackingAllowed()) return;
   window.dataLayer = window.dataLayer || [];
   window.dataLayer.push({
     event: eventName,
