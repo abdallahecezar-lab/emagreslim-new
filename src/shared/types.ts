@@ -355,6 +355,10 @@ export interface AffiliateProfile {
   email: string;
   memberName: string;
   referralCode: string;
+  whatsapp?: string;
+  commissionRate?: number;
+  addedManually?: boolean;
+  notes?: string;
   pixKeyType?: PixKeyType;
   pixKey?: string;
   holderName?: string;
