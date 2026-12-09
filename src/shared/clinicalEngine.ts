@@ -35,15 +35,50 @@ export interface DataSanityCheckResult {
 }
 
 export const UNUSUAL_DATA_LOCK_MESSAGE =
-  'Seus dados apresentam algumas características incomuns. Revise-os ou espere que nossa equipe entre em contato para confirmar.';
+  'Algumas informações enviadas podem conter erros de digitação. Nossa equipe entrará em contato para confirmar seus dados e finalizar seu cadastro com segurança.';
+
+function isSuspiciousName(raw?: string | null): boolean {
+  if (!raw) return false;
+  const cleaned = raw.trim();
+  if (!cleaned) return false;
+  const lettersOnly = cleaned.replace(/[^a-zA-ZÀ-ÿ]/g, '');
+  if (lettersOnly.length < 2) return true;
+  if (/^(.)\1{3,}$/i.test(lettersOnly)) return true; // Ex.: aaaa, xxxx
+  if (/^(asdf|qwer|zxcv|teste?\s*\d*|admin|null|none|xxx)$/i.test(cleaned)) return true;
+  return false;
+}
+
+function isSuspiciousWhatsapp(raw?: string | null): boolean {
+  if (!raw) return false;
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 0) return false;
+  if (digits.length < 10 || digits.length > 13) return true;
+  const local = digits.startsWith('55') && digits.length >= 12 ? digits.slice(2) : digits;
+  if (/^(\d)\1+$/.test(local)) return true; // Ex.: 00000000000, 11111111111
+  if (local.startsWith('00') || local.includes('12345678') || local.includes('98765432')) return true;
+  return false;
+}
 
 export function evaluateDataSanityLock(data: {
+  memberName?: string | null;
+  whatsapp?: string | null;
   age?: number | null;
   heightCm?: number | null;
   weightKg?: number | null;
   targetWeightKg?: number | null;
+  waterIntakeLiters?: number | null;
+  exerciseMinutesPerWeek?: number | null;
+  previousWeightKg?: number | null;
 }): DataSanityCheckResult {
   const reasons: string[] = [];
+
+  if (isSuspiciousName(data.memberName)) {
+    reasons.push(`Nome informado ("${data.memberName?.trim()}") parece conter erro de digitação ou caracteres inválidos.`);
+  }
+
+  if (isSuspiciousWhatsapp(data.whatsapp)) {
+    reasons.push(`WhatsApp informado ("${data.whatsapp?.trim()}") apresenta sequência inválida ou repetida.`);
+  }
 
   const age = typeof data.age === 'number' && Number.isFinite(data.age) ? data.age : null;
   const height =
@@ -53,6 +88,18 @@ export function evaluateDataSanityLock(data: {
   const target =
     typeof data.targetWeightKg === 'number' && Number.isFinite(data.targetWeightKg)
       ? data.targetWeightKg
+      : null;
+  const water =
+    typeof data.waterIntakeLiters === 'number' && Number.isFinite(data.waterIntakeLiters)
+      ? data.waterIntakeLiters
+      : null;
+  const exercise =
+    typeof data.exerciseMinutesPerWeek === 'number' && Number.isFinite(data.exerciseMinutesPerWeek)
+      ? data.exerciseMinutesPerWeek
+      : null;
+  const prevWeight =
+    typeof data.previousWeightKg === 'number' && Number.isFinite(data.previousWeightKg)
+      ? data.previousWeightKg
       : null;
 
   if (age !== null) {
@@ -85,6 +132,20 @@ export function evaluateDataSanityLock(data: {
     } else if (target > 220) {
       reasons.push(`Meta de peso informada (${target} kg) fora da faixa padrão (máximo 220 kg).`);
     }
+  }
+
+  if (water !== null && water > 8) {
+    reasons.push(`Ingestão de água informada (${water} L/dia) está muito acima da faixa fisiológica usual.`);
+  }
+
+  if (exercise !== null && exercise > 1200) {
+    reasons.push(`Volume semanal de treino (${exercise} min/sem) excede a faixa operacional padrão.`);
+  }
+
+  if (prevWeight !== null && weight !== null && Math.abs(prevWeight - weight) > 25) {
+    reasons.push(
+      `Variação extrema entre o peso anterior (${prevWeight} kg) e o atual (${weight} kg) em um único ciclo.`
+    );
   }
 
   if (height !== null && height >= 125 && height <= 225) {
@@ -209,7 +270,50 @@ export const PaidAssessmentInputSchema = z.object({
   avoidFoods: z.string().max(1000).default(''),
   previousAttempts: z.string().max(1000).default(''),
   whatWouldMakeHard: z.string().max(1000).default(''),
-  firstWeekChange: z.string().max(1000).default('')
+  firstWeekChange: z.string().max(1000).default(''),
+  reassessmentFeedback: z
+    .object({
+      previousWeightKg: z.number().finite().min(30).max(320).optional(),
+      adherenceScore: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]),
+      satisfactionScore: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]),
+      difficultyScore: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)]),
+      easiestMeal: z.string().max(120),
+      easiestMealReasons: z.array(z.string().max(200)).default([]),
+      hardestMeal: z.string().max(120),
+      hardestMealReasons: z.array(z.string().max(200)).default([]),
+      trainingChange: z.enum([
+        'sem_mudanca',
+        'aumentou_frequencia_intensidade',
+        'comecou_treinar',
+        'diminuiu_ou_parou',
+        'mudou_horario_treino'
+      ]),
+      routineNotes: z.string().max(1000).optional(),
+      panBarrierProgress: z
+        .enum(['melhorou_muito', 'melhorou_pouco', 'igual', 'nova_barreira'])
+        .optional(),
+      weekendAdherence: z
+        .enum(['seguiu_bem', 'saiu_1_2_refeicoes', 'perdeu_ritmo_fds'])
+        .optional(),
+      hungerLevelScore: z
+        .union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)])
+        .optional(),
+      energySleepScore: z
+        .union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5)])
+        .optional(),
+      bowelHydrationStatus: z
+        .enum(['otimo', 'agua_baixa', 'constipacao_estufamento'])
+        .optional(),
+      bodyMeasuresProgress: z
+        .enum(['roupas_folgadas', 'pouca_mudanca', 'sem_mudanca'])
+        .optional(),
+      substitutionsUsed: z
+        .enum(['sim_ajudou', 'pouco', 'enjoei_alimentos'])
+        .optional(),
+      newClinicalChanges: z.boolean().optional(),
+      newClinicalChangesNotes: z.string().max(1000).optional()
+    })
+    .optional()
 });
 
 export const CheckinInputSchema = z.object({
@@ -347,14 +451,71 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     !rawInput.firstWeekChange.trim()
   ].filter(Boolean).length;
 
+  const rf = rawInput.reassessmentFeedback;
+  const remainingToLose =
+    Number.isFinite(weight) && Number.isFinite(targetWeight)
+      ? Math.max(0, Number((weight - targetWeight).toFixed(1)))
+      : 0;
+
+  let deficitRatio = 0.18; // padrão 18%
+  let proteinPerKgTarget = 1.6;
+  let reassessmentStrategySummary: string | undefined;
+
+  if (rawInput.journeyType === 'reassessment' && rf) {
+    const goodEnergyAndHunger =
+      (rf.energySleepScore ?? 4) >= 3 && (rf.hungerLevelScore ?? 2) <= 3;
+    const highHungerOrLowEnergy =
+      (rf.energySleepScore ?? 4) <= 2 || (rf.hungerLevelScore ?? 2) >= 4;
+
+    if (
+      rf.adherenceScore >= 4 &&
+      rf.satisfactionScore >= 4 &&
+      rf.difficultyScore <= 2 &&
+      remainingToLose >= 6 &&
+      goodEnergyAndHunger
+    ) {
+      deficitRatio = 0.24;
+      proteinPerKgTarget = 1.7;
+      reassessmentStrategySummary = `Estratégia Acelerada Segura (-24% TDEE · proteína 1,7 g/kg): alta adesão (${rf.adherenceScore}/5), alta satisfação (${rf.satisfactionScore}/5), baixa dificuldade (${rf.difficultyScore}/5), boa energia/controle de fome e ${remainingToLose} kg restantes até a meta.`;
+    } else if (rf.difficultyScore >= 4 || rf.adherenceScore <= 2 || highHungerOrLowEnergy) {
+      deficitRatio = 0.14;
+      proteinPerKgTarget = 1.6;
+      reassessmentStrategySummary = `Estratégia de Adesão e Saciedade (-14% TDEE): foco em conforto, controle de fome/energia e mais volume prático na refeição mais desafiadora (${rf.hardestMeal}).`;
+    } else {
+      deficitRatio = 0.19;
+      proteinPerKgTarget = 1.6;
+      reassessmentStrategySummary = `Estratégia Equilibrada Progressiva (-19% TDEE): adesão (${rf.adherenceScore}/5), satisfação (${rf.satisfactionScore}/5) e ajuste fino focado em proteger ${rf.hardestMeal} mantendo os pontos fortes de ${rf.easiestMeal}.`;
+    }
+  }
+
   const pan: PanDocument = {
     primaryBarrier:
-      !rawInput.hasFridge || rawInput.budgetPriority
-        ? 'Falta de refrigeração fora de casa associada à prioridade de baixo custo'
-        : rawInput.hungerPeakTime === 'tarde_noite' || rawInput.hungerPeakTime === 'madrugada_pos_turno'
-          ? 'Intervalo prolongado até o fim da tarde/turno concentrando fome intensa'
-          : 'Histórico de abandono após estratégias excessivamente restritivas',
+      rf && rf.hardestMeal
+        ? `Fricção concentrada em "${rf.hardestMeal}" (${rf.hardestMealReasons[0] || 'ajuste de rotina na reavaliação'})`
+        : !rawInput.hasFridge || rawInput.budgetPriority
+          ? 'Falta de refrigeração fora de casa associada à prioridade de baixo custo'
+          : rawInput.hungerPeakTime === 'tarde_noite' || rawInput.hungerPeakTime === 'madrugada_pos_turno'
+            ? 'Intervalo prolongado até o fim da tarde/turno concentrando fome intensa'
+            : 'Histórico de abandono após estratégias excessivamente restritivas',
     secondaryBarriers: [
+      rf
+        ? `Reavaliação do ciclo anterior: Adesão ${rf.adherenceScore}/5 · Satisfação ${rf.satisfactionScore}/5 · Dificuldade ${rf.difficultyScore}/5`
+        : null,
+      rf?.panBarrierProgress
+        ? `Evolução da barreira anterior do PAN: ${rf.panBarrierProgress.replace(/_/g, ' ')}`
+        : null,
+      rf?.weekendAdherence
+        ? `Adesão no fim de semana: ${rf.weekendAdherence.replace(/_/g, ' ')}`
+        : null,
+      rf?.hungerLevelScore || rf?.energySleepScore
+        ? `Sinais fisiológicos: Fome geral ${rf.hungerLevelScore ?? 'N/D'}/5 · Energia/Sono ${rf.energySleepScore ?? 'N/D'}/5`
+        : null,
+      rf?.bodyMeasuresProgress
+        ? `Progresso além da balança (medidas/roupas): ${rf.bodyMeasuresProgress.replace(/_/g, ' ')}`
+        : null,
+      rf && rf.hardestMealReasons.length > 0
+        ? `Motivos na refeição mais difícil (${rf.hardestMeal}): ${rf.hardestMealReasons.join('; ')}`
+        : null,
       rawInput.previousAttempts.trim()
         ? `Tentativas anteriores: "${rawInput.previousAttempts.trim()}"`
         : null,
@@ -363,11 +524,27 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
       rawInput.shiftWorker ? 'Rotina em turnos alternados exigindo janelas móveis' : null
     ].filter((v): v is string => Boolean(v)),
     memberEvidence: [
+      ...(rf
+        ? [
+            `Refeição mais fácil: ${rf.easiestMeal} (${rf.easiestMealReasons.join('; ') || 'boa adaptação'})`,
+            `Refeição mais difícil: ${rf.hardestMeal} (${rf.hardestMealReasons.join('; ') || 'requer adaptação'})`,
+            `Rotina de treinos na reavaliação: ${rf.trainingChange.replace(/_/g, ' ')}${rf.routineNotes ? ` — "${rf.routineNotes}"` : ''}`,
+            ...(rf.bowelHydrationStatus
+              ? [`Intestino e hidratação no ciclo: ${rf.bowelHydrationStatus.replace(/_/g, ' ')}`]
+              : [])
+          ]
+        : []),
       `Contexto da fome: ${rawInput.hungerCauseContext.trim() ? `"${rawInput.hungerCauseContext.trim()}"` : 'precisa esclarecer'}`,
       `O que tornaria difícil: ${rawInput.whatWouldMakeHard.trim() ? `"${rawInput.whatWouldMakeHard.trim()}"` : 'precisa esclarecer'}`,
       `Acordo Semana 1: ${rawInput.firstWeekChange.trim() ? `"${rawInput.firstWeekChange.trim()}"` : 'precisa esclarecer'}`
     ],
     methodInterventions: [
+      ...(reassessmentStrategySummary ? [reassessmentStrategySummary] : []),
+      ...(rf
+        ? [
+            `Replicar o padrão prático que funcionou bem em "${rf.easiestMeal}" e reforçar saciedade/substituições rápidas em "${rf.hardestMeal}".`
+          ]
+        : []),
       'Preservar alimentos culturalmente reconhecíveis (como arroz e feijão) em porções definidas.',
       'Estruturar refeição intermediária cerca de 2h30 antes do pico habitual de fome.',
       !rawInput.hasFridge
@@ -576,6 +753,13 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     });
   }
 
+  if (rf?.newClinicalChanges) {
+    triggers.push({
+      group: 'Atualização clínica na reavaliação',
+      reason: `Membro relatou novo medicamento, diagnóstico ou alteração clínica desde o último ciclo${rf.newClinicalChangesNotes ? `: "${rf.newClinicalChangesNotes}"` : '.'}`
+    });
+  }
+
   // Cálculo Energético Documentado: Mifflin-St Jeor (1990) + DRI Energy (2023)
   let bmr: number | undefined;
   let activityFactorUsed: number | undefined;
@@ -600,7 +784,11 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
           : 0;
     activityFactorUsed = Number((baseWork + exerciseAddition).toFixed(2));
     tdee = Math.round(bmr * activityFactorUsed);
-    proposedKcal = Math.round(tdee * 0.82);
+    proposedKcal = Math.round(tdee * (1 - deficitRatio));
+    // Em estratégia acelerada de reavaliação, garante que nunca caia abaixo do piso seguro (1.250 kcal) se o déficit moderado padrão já seria seguro
+    if (deficitRatio > 0.18 && proposedKcal <= 1220 && Math.round(tdee * 0.82) > 1220) {
+      proposedKcal = 1250;
+    }
 
     if (proposedKcal <= 800) {
       triggers.push({
@@ -800,9 +988,9 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     };
   }
 
-  const proteinTargetG = Math.round(weight * 1.6);
+  const proteinTargetG = Math.round(weight * proteinPerKgTarget);
   const fatTargetG = Math.round((proposedKcal * 0.27) / 9);
-  const carbsTargetG = Math.round((proposedKcal - proteinTargetG * 4 - fatTargetG * 9) / 4);
+  const carbsTargetG = Math.max(80, Math.round((proposedKcal - proteinTargetG * 4 - fatTargetG * 9) / 4));
   const waterTargetMl = Math.round(weight * 35);
 
   const compatibleCarbs = CURATED_FOOD_CATALOG.filter(
@@ -878,21 +1066,22 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
         'Aporte Proteico & Renal: Leidy et al. (AJCN, 2015) + KDIGO (2024)',
         'Composição & Medidas Caseiras: TACO 4ª ed. (NEPA/Unicamp) + IBGE POF 2008-2009'
       ],
-      equationUsed: `Mifflin-St Jeor (GER: ${bmr} kcal) × Fator DRI (${activityFactorUsed}) = ${tdee} kcal/dia (déficit moderado de 18%)`,
+      equationUsed: `Mifflin-St Jeor (GER: ${bmr} kcal) × Fator DRI (${activityFactorUsed}) = ${tdee} kcal/dia (déficit de ${Math.round(deficitRatio * 100)}%)`,
       bmrKcal: bmr,
       activityFactorUsed,
       tdeeKcal: tdee,
       targetKcal: proposedKcal,
       macros: {
         proteinG: proteinTargetG,
-        proteinPerKg: 1.6,
+        proteinPerKg: proteinPerKgTarget,
         carbsG: carbsTargetG,
         fatG: fatTargetG
       },
       waterTargetMl,
       waterNote: 'Referência prática de água e líquidos totais (35 ml/kg) para adultos sem restrição hídrica.',
       meals,
-      substitutions
+      substitutions,
+      ...(reassessmentStrategySummary ? { reassessmentStrategySummary } : {})
     }
   };
 }

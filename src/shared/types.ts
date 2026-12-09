@@ -121,6 +121,37 @@ export interface AssessmentInput {
   previousAttempts: string;
   whatWouldMakeHard: string;
   firstWeekChange: string;
+  reassessmentFeedback?: ReassessmentFeedback;
+}
+
+export type ReassessmentTrainingChange =
+  | 'sem_mudanca'
+  | 'aumentou_frequencia_intensidade'
+  | 'comecou_treinar'
+  | 'diminuiu_ou_parou'
+  | 'mudou_horario_treino';
+
+export interface ReassessmentFeedback {
+  previousWeightKg?: number;
+  adherenceScore: 1 | 2 | 3 | 4 | 5;
+  satisfactionScore: 1 | 2 | 3 | 4 | 5;
+  difficultyScore: 1 | 2 | 3 | 4 | 5;
+  easiestMeal: string;
+  easiestMealReasons: string[];
+  hardestMeal: string;
+  hardestMealReasons: string[];
+  trainingChange: ReassessmentTrainingChange;
+  routineNotes?: string;
+  // Segunda consulta completa ligada ao PAN & sinais fisiológicos
+  panBarrierProgress?: 'melhorou_muito' | 'melhorou_pouco' | 'igual' | 'nova_barreira';
+  weekendAdherence?: 'seguiu_bem' | 'saiu_1_2_refeicoes' | 'perdeu_ritmo_fds';
+  hungerLevelScore?: 1 | 2 | 3 | 4 | 5;
+  energySleepScore?: 1 | 2 | 3 | 4 | 5;
+  bowelHydrationStatus?: 'otimo' | 'agua_baixa' | 'constipacao_estufamento';
+  bodyMeasuresProgress?: 'roupas_folgadas' | 'pouca_mudanca' | 'sem_mudanca';
+  substitutionsUsed?: 'sim_ajudou' | 'pouco' | 'enjoei_alimentos';
+  newClinicalChanges?: boolean;
+  newClinicalChangesNotes?: string;
 }
 
 export interface AggravationTrigger {
@@ -179,6 +210,7 @@ export interface PrescriptionResult {
   meals?: MealSection[];
   substitutions?: SubstitutionGroup[];
   manualPlanText?: string;
+  reassessmentStrategySummary?: string;
 }
 
 export interface EngineEvaluationResult {
@@ -234,6 +266,8 @@ export interface AssessmentRecord {
   memberPanFeedback: string;
   includeChaFit21D?: boolean;
   totalAmountBrl?: number;
+  unusualDataFlags?: string[];
+  editedByAdminAt?: string;
 }
 
 export type EmailTemplateKey =
@@ -241,7 +275,8 @@ export type EmailTemplateKey =
   | 'purchase_confirmed'
   | 'awaiting_review_24h'
   | 'plan_delivered'
-  | 'clarification_request';
+  | 'clarification_request'
+  | 'client_access_code';
 
 export interface EmailOutboxItem {
   id: string;
@@ -286,3 +321,100 @@ export interface LeadRecord {
   createdAt: string;
   updatedAt: string;
 }
+
+export interface BlogPost {
+  id: string;
+  slug: string;
+  title: string;
+  category: string;
+  excerpt: string;
+  content: string;
+  coverImageUrl?: string;
+  authorName: string;
+  status: 'published' | 'draft';
+  publishedAt: string;
+  updatedAt: string;
+}
+
+export interface CouponRecord {
+  id: string;
+  code: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  active: boolean;
+  maxUses?: number;
+  usesCount: number;
+  expiresAt?: string;
+  description?: string;
+  createdAt: string;
+}
+
+export type PixKeyType = 'cpf' | 'email' | 'telefone' | 'aleatoria';
+
+export interface AffiliateProfile {
+  email: string;
+  memberName: string;
+  referralCode: string;
+  pixKeyType?: PixKeyType;
+  pixKey?: string;
+  holderName?: string;
+  holderCpf?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CommissionStatus =
+  | 'pending_hold'
+  | 'available'
+  | 'requested'
+  | 'paid'
+  | 'cancelled_refund';
+
+export interface AffiliateCommission {
+  id: string;
+  affiliateEmail: string;
+  affiliateCode: string;
+  orderId: string;
+  buyerName: string;
+  buyerEmail: string;
+  orderAmountBrl: number;
+  commissionRate: number;
+  commissionBrl: number;
+  status: CommissionStatus;
+  createdAt: string;
+  availableAt: string;
+  payoutRequestId?: string;
+  cancelReason?: string;
+}
+
+export interface AffiliatePayoutRequest {
+  id: string;
+  affiliateEmail: string;
+  affiliateName: string;
+  referralCode: string;
+  amountBrl: number;
+  commissionIds: string[];
+  pixKeyType: PixKeyType;
+  pixKey: string;
+  holderName: string;
+  holderCpf: string;
+  status: 'requested' | 'paid' | 'rejected';
+  requestedAt: string;
+  processedAt?: string;
+  adminNote?: string;
+}
+
+export interface RefundRequestRecord {
+  id: string;
+  orderId: string;
+  assessmentId?: string;
+  memberName: string;
+  email: string;
+  amountBrl: number;
+  reason: string;
+  status: 'requested' | 'approved_refunded' | 'rejected';
+  requestedAt: string;
+  processedAt?: string;
+  adminNote?: string;
+}
+
