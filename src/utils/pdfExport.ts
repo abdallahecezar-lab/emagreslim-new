@@ -1076,13 +1076,23 @@ export function exportAssessmentPlanPdf(evaluation: AssessmentRecord): void {
     {
       label: 'PROTEÍNA PROTETORA',
       value: `${prescription.macros.proteinG}g / dia`,
-      sub: `${prescription.macros.proteinPerKg} g/kg massa`,
+      sub:
+        prescription.proteinStrategy?.tier === 'sports_high_frequency'
+          ? prescription.proteinStrategy.usedAdjustedWeight
+            ? `${prescription.proteinStrategy.targetPerKgReference} g/kg ajust. (5x+)`
+            : `${prescription.proteinStrategy.targetPerKgReference} g/kg · Esportivo 5x+`
+          : prescription.proteinStrategy?.tier === 'active_moderate'
+            ? `${prescription.proteinStrategy.targetPerKgReference} g/kg · Ativo 3–4x`
+            : `${prescription.macros.proteinPerKg} g/kg massa`,
       accent: true
     },
     {
       label: 'CARBO / GORDURA',
       value: `${prescription.macros.carbsG}g / ${prescription.macros.fatG}g`,
-      sub: 'Energia equilibrada',
+      sub:
+        prescription.proteinStrategy?.tier === 'sports_high_frequency'
+          ? 'Carbo redistribuído p/ proteína'
+          : 'Energia equilibrada',
       accent: false
     },
     {
@@ -1116,10 +1126,14 @@ export function exportAssessmentPlanPdf(evaluation: AssessmentRecord): void {
   });
 
   y += 28.5;
-  const eqLines = measureWrappedLines(doc, `Memorial energético: ${prescription.equationUsed}`, maxWidth, 'normal', 8.2);
+  const eqText =
+    prescription.proteinStrategy && prescription.proteinStrategy.tier !== 'standard'
+      ? `Memorial energético: ${prescription.equationUsed} · ${prescription.proteinStrategy.label} (ISSN 2017 / Longland 2016 / Helms 2014).`
+      : `Memorial energético: ${prescription.equationUsed}`;
+  const eqLines = measureWrappedLines(doc, eqText, maxWidth, 'normal', 8.0);
   doc.setTextColor(87, 83, 78);
   doc.text(eqLines, margin, y);
-  y += eqLines.length * 4 + 3;
+  y += eqLines.length * 3.8 + 2.5;
 
   // Ilustração: Regra da Porção Inteira vs Mix por Classes
   const platePng = renderPlateSplitRulePng();
