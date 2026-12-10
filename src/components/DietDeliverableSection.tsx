@@ -149,7 +149,15 @@ export const DietDeliverableSection: React.FC<DietDeliverableSectionProps> = ({
             <p className="text-xl font-serif font-semibold text-[#03422A] mt-0.5 tabular-nums">
               {prescription.macros.proteinG}g ({prescription.macros.proteinPerKg} g/kg)
             </p>
-            <span className="text-[11px] text-stone-500">Saciedade e massa magra</span>
+            <span className="text-[11px] text-stone-500">
+              {prescription.proteinStrategy?.tier === 'sports_high_frequency'
+                ? prescription.proteinStrategy.usedAdjustedWeight
+                  ? `Modo Esportivo (${prescription.proteinStrategy.targetPerKgReference} g/kg ajust.)`
+                  : `Modo Esportivo (${prescription.proteinStrategy.targetPerKgReference} g/kg · 5x+/sem)`
+                : prescription.proteinStrategy?.tier === 'active_moderate'
+                  ? `Perfil Ativo (${prescription.proteinStrategy.targetPerKgReference} g/kg · 3–4x/sem)`
+                  : 'Saciedade e massa magra'}
+            </span>
           </div>
           <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200">
             <span className="text-[11px] text-stone-500 block">Água em 4 Períodos</span>
@@ -166,6 +174,33 @@ export const DietDeliverableSection: React.FC<DietDeliverableSectionProps> = ({
             <span className="text-[11px] text-stone-500">+ 400g+/dia de legumes e frutas</span>
           </div>
         </div>
+
+        {prescription.proteinStrategy && prescription.proteinStrategy.tier !== 'standard' && (
+          <div className="rounded-xl bg-[#03422A]/[0.04] border border-[#03422A]/20 p-4 space-y-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#03422A] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>{prescription.proteinStrategy.label}</span>
+            </span>
+            <p className="text-xs text-stone-800 leading-relaxed">
+              {prescription.proteinStrategy.detail}
+            </p>
+            <p className="text-[11px] text-stone-500">
+              Base científica: Jäger et al. (ISSN, 2017) · Longland et al. (AJCN, 2016) · Helms et al. (IJSPP, 2014).
+            </p>
+          </div>
+        )}
+
+        {prescription.reassessmentStrategySummary && (
+          <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-4 space-y-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[#03422A] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Ajuste Individualizado da sua Reavaliação</span>
+            </span>
+            <p className="text-xs text-stone-800 leading-relaxed">
+              {prescription.reassessmentStrategySummary}
+            </p>
+          </div>
+        )}
 
         {/* Como usar o sistema de Classes & Mix */}
         <div className="rounded-xl bg-[#F9F8F4] border border-stone-200 p-5 space-y-4">
