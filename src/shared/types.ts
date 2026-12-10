@@ -211,6 +211,14 @@ export interface PrescriptionResult {
   substitutions?: SubstitutionGroup[];
   manualPlanText?: string;
   reassessmentStrategySummary?: string;
+  proteinStrategy?: {
+    tier: 'standard' | 'active_moderate' | 'sports_high_frequency';
+    label: string;
+    detail: string;
+    targetPerKgReference: number;
+    referenceWeightKg: number;
+    usedAdjustedWeight: boolean;
+  };
 }
 
 export interface EngineEvaluationResult {

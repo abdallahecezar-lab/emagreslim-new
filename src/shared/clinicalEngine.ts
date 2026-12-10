@@ -988,9 +988,90 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     };
   }
 
-  const proteinTargetG = Math.round(weight * proteinPerKgTarget);
-  const fatTargetG = Math.round((proposedKcal * 0.27) / 9);
-  const carbsTargetG = Math.max(80, Math.round((proposedKcal - proteinTargetG * 4 - fatTargetG * 9) / 4));
+  const exerciseMins = Math.max(0, Number(rawInput.exerciseMinutesPerWeek) || 0);
+  const heightMForProtein = Number.isFinite(height) && height > 0 ? height / 100 : 1.68;
+  const usedAdjustedWeight = bmi !== null && bmi >= 30;
+  const idealWeightAtBmi25 = 25 * heightMForProtein * heightMForProtein;
+  const proteinReferenceWeightKg = usedAdjustedWeight
+    ? Number((idealWeightAtBmi25 + 0.4 * (weight - idealWeightAtBmi25)).toFixed(1))
+    : Number(weight.toFixed(1));
+
+  let proteinTier: 'standard' | 'active_moderate' | 'sports_high_frequency' = 'standard';
+  let baseProteinPerKg = proteinPerKgTarget; // 1.6 padrão (ou 1.7 em reavaliação acelerada)
+  let fatRatio = 0.27;
+  let carbFloorG = 80;
+
+  if (exerciseMins >= 150) {
+    proteinTier = 'sports_high_frequency';
+    baseProteinPerKg = 2.2;
+    fatRatio = 0.24;
+    carbFloorG = 110;
+  } else if (exerciseMins >= 90) {
+    proteinTier = 'active_moderate';
+    baseProteinPerKg = Math.max(1.8, proteinPerKgTarget);
+    fatRatio = 0.26;
+    carbFloorG = 95;
+  }
+
+  let proteinTargetG = Math.round(proteinReferenceWeightKg * baseProteinPerKg);
+  let fatTargetG = Math.round((proposedKcal * fatRatio) / 9);
+  let carbsTargetG = Math.round((proposedKcal - proteinTargetG * 4 - fatTargetG * 9) / 4);
+
+  // Preserva integralmente o déficit calórico (proposedKcal) priorizando retirada nos carboidratos,
+  // sem comprometer o piso mínimo de carboidrato para o treino nem o mínimo fisiológico de gorduras (20% AMDR).
+  if (carbsTargetG < carbFloorG) {
+    const minFatG = Math.round((proposedKcal * 0.2) / 9);
+    const maxCarbWithMinFat = Math.round((proposedKcal - proteinTargetG * 4 - minFatG * 9) / 4);
+    if (maxCarbWithMinFat >= carbFloorG) {
+      carbsTargetG = carbFloorG;
+      fatTargetG = Math.max(minFatG, Math.round((proposedKcal - proteinTargetG * 4 - carbsTargetG * 4) / 9));
+    } else {
+      fatTargetG = minFatG;
+      carbsTargetG = carbFloorG;
+      proteinTargetG = Math.max(
+        Math.round(proteinReferenceWeightKg * 1.6),
+        Math.round((proposedKcal - fatTargetG * 9 - carbsTargetG * 4) / 4)
+      );
+    }
+  }
+
+  const effectiveProteinPerKgTotal = Number((proteinTargetG / Math.max(30, weight)).toFixed(1));
+  const effectiveProteinPerKgRef = Number((proteinTargetG / Math.max(30, proteinReferenceWeightKg)).toFixed(1));
+
+  const proteinStrategy =
+    proteinTier === 'sports_high_frequency'
+      ? {
+          tier: proteinTier,
+          label: 'Protocolo Esportivo de Alta Frequência (Treino 5x+/sem)',
+          detail: usedAdjustedWeight
+            ? `Como você treina 5 ou mais dias na semana em déficit calórico, elevamos a proteína para ${effectiveProteinPerKgRef.toFixed(1)} g/kg de peso de referência ajustado (${proteinReferenceWeightKg} kg → ${proteinTargetG}g/dia, equivalente a ${effectiveProteinPerKgTotal.toFixed(1)} g/kg do peso atual), redistribuindo calorias dos carboidratos e preservando intacta a restrição calórica para proteger massa magra e desempenho.`
+            : `Como você treina 5 ou mais dias na semana em déficit calórico, elevamos a proteína para ${effectiveProteinPerKgRef.toFixed(1)} g/kg (${proteinTargetG}g/dia), redistribuindo calorias dos carboidratos e preservando intacta a restrição calórica para proteger massa magra, saciedade e rendimento nos treinos.`,
+          targetPerKgReference: effectiveProteinPerKgRef,
+          referenceWeightKg: proteinReferenceWeightKg,
+          usedAdjustedWeight
+        }
+      : proteinTier === 'active_moderate'
+        ? {
+            tier: proteinTier,
+            label: 'Aporte Proteico Ativo (Treino 3–4x/sem)',
+            detail: usedAdjustedWeight
+              ? `Rotina ativa de 3 a 4 treinos semanais: aporte proteico calibrado em ${effectiveProteinPerKgRef.toFixed(1)} g/kg de peso ajustado (${proteinReferenceWeightKg} kg → ${proteinTargetG}g/dia) para preservar massa muscular durante o emagrecimento.`
+              : `Rotina ativa de 3 a 4 treinos semanais: aporte proteico calibrado em ${effectiveProteinPerKgRef.toFixed(1)} g/kg (${proteinTargetG}g/dia) para preservar massa muscular e saciedade durante o déficit.`,
+            targetPerKgReference: effectiveProteinPerKgRef,
+            referenceWeightKg: proteinReferenceWeightKg,
+            usedAdjustedWeight
+          }
+        : {
+            tier: proteinTier,
+            label: 'Aporte Proteico Padrão Protetor',
+            detail: usedAdjustedWeight
+              ? `Aporte proteico de ${effectiveProteinPerKgRef.toFixed(1)} g/kg de peso ajustado (${proteinReferenceWeightKg} kg → ${proteinTargetG}g/dia) para saciedade, adesão e preservação de massa magra.`
+              : `Aporte proteico de ${effectiveProteinPerKgRef.toFixed(1)} g/kg (${proteinTargetG}g/dia) para saciedade, adesão e preservação de massa magra.`,
+            targetPerKgReference: effectiveProteinPerKgRef,
+            referenceWeightKg: proteinReferenceWeightKg,
+            usedAdjustedWeight
+          };
+
   const waterTargetMl = Math.round(weight * 35);
 
   const compatibleCarbs = CURATED_FOOD_CATALOG.filter(
@@ -1048,6 +1129,19 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     }
   ];
 
+  const scientificReferences = [
+    'Gasto Energético em Repouso (GER): Equação de Mifflin-St Jeor (AJCN, 1990)',
+    'Fator de Atividade & Necessidade Energética: DRI Energy (National Academies, 2023)',
+    'Segurança Calórica: NICE NG246 (2025/2026) — bloqueio automático <= 1.200 kcal/dia',
+    ...(proteinTier !== 'standard'
+      ? [
+          'Nutrição Esportiva em Déficit: Jäger et al. (ISSN Position Stand, JISSN 2017) · Longland et al. (AJCN, 2016) · Helms et al. (IJSPP, 2014)',
+          'Segurança Proteica & Renal: Leidy et al. (AJCN, 2015) · Devries et al. (J Nutr, 2018) · KDIGO (2024)'
+        ]
+      : ['Aporte Proteico & Renal: Leidy et al. (AJCN, 2015) + KDIGO (2024)']),
+    'Composição & Medidas Caseiras: TACO 4ª ed. (NEPA/Unicamp) + IBGE POF 2008-2009'
+  ];
+
   return {
     engineVersion: 'emagreslim-engine-v0.6.0',
     eligibilityStatus: 'direct_release',
@@ -1059,13 +1153,7 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
     feasibilityProfile,
     pan,
     prescription: {
-      scientificReferences: [
-        'Gasto Energético em Repouso (GER): Equação de Mifflin-St Jeor (AJCN, 1990)',
-        'Fator de Atividade & Necessidade Energética: DRI Energy (National Academies, 2023)',
-        'Segurança Calórica: NICE NG246 (2025/2026) — bloqueio automático <= 1.200 kcal/dia',
-        'Aporte Proteico & Renal: Leidy et al. (AJCN, 2015) + KDIGO (2024)',
-        'Composição & Medidas Caseiras: TACO 4ª ed. (NEPA/Unicamp) + IBGE POF 2008-2009'
-      ],
+      scientificReferences,
       equationUsed: `Mifflin-St Jeor (GER: ${bmr} kcal) × Fator DRI (${activityFactorUsed}) = ${tdee} kcal/dia (déficit de ${Math.round(deficitRatio * 100)}%)`,
       bmrKcal: bmr,
       activityFactorUsed,
@@ -1073,10 +1161,11 @@ export function runEmagreSlimEngineV06(rawInput: AssessmentInput): EngineEvaluat
       targetKcal: proposedKcal,
       macros: {
         proteinG: proteinTargetG,
-        proteinPerKg: proteinPerKgTarget,
+        proteinPerKg: effectiveProteinPerKgTotal,
         carbsG: carbsTargetG,
         fatG: fatTargetG
       },
+      proteinStrategy,
       waterTargetMl,
       waterNote: 'Referência prática de água e líquidos totais (35 ml/kg) para adultos sem restrição hídrica.',
       meals,
@@ -1159,7 +1248,11 @@ export function computeFreeMappingAnalysis(input: AssessmentInput): FreeMappingA
   let exerciseRecommendationDetail =
     'Você já pratica exercício regularmente. Manter esse ritmo junto ao aporte proteico adequado preserva músculos e acelera a perda de gordura real.';
 
-  if (mins === 0) {
+  if (mins >= 150) {
+    exerciseRecommendationTitle = 'Perfil Esportivo (5+ dias/sem): Protocolo de Alta Proteína (2,2 g/kg)';
+    exerciseRecommendationDetail =
+      'Como você treina 5 ou mais dias na semana, seu plano completo EmagreSLIM ativa automaticamente o ajuste esportivo: mantemos o déficit calórico e redirecionamos calorias dos carboidratos para a proteína (até 2,2 g/kg, com proteção de peso ajustado em IMC ≥ 30) para proteger massa magra e rendimento.';
+  } else if (mins === 0) {
     exerciseRecommendationTitle = 'Comece devagar: 20 a 30 min de caminhada, 3x na semana';
     exerciseRecommendationDetail =
       'Você relatou não praticar exercício hoje. Começar com caminhadas leves ou alongamentos 3 vezes por semana já aumenta seu gasto energético, melhora o controle da fome e acelera sua evolução entre as avaliações.';

@@ -103,11 +103,11 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       ? prescription.meals.length
       : evaluation.input.preferredMealCount || 4;
 
-  // Fator de escala relativo a um plano padrão de 1800 kcal
+  // Fator de escala relativo a um plano padrão de 1800 kcal (suporta protocolo esportivo 2,2 g/kg com redistribuição de carboidratos)
   const kcalScale = Math.max(0.75, Math.min(1.55, targetKcal / 1800));
-  const protScale = Math.max(0.75, Math.min(1.6, totalProtein / 120));
-  const carbScale = Math.max(0.7, Math.min(1.6, totalCarbs / 180));
-  const fatScale = Math.max(0.75, Math.min(1.5, totalFat / 55));
+  const protScale = Math.max(0.75, Math.min(1.85, totalProtein / 120));
+  const carbScale = Math.max(0.58, Math.min(1.6, totalCarbs / 180));
+  const fatScale = Math.max(0.72, Math.min(1.5, totalFat / 55));
 
   // Listas ricas de alimentos por classe (filtradas por alergias/preferências)
   const fruitsClass1List =
