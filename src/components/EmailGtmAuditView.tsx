@@ -1,20 +1,62 @@
 import React, { useState } from 'react';
-import { Activity, Eye, Mail, X } from 'lucide-react';
+import { Activity, CheckCircle2, Eye, Mail, Send, X, AlertCircle } from 'lucide-react';
 import { EMAIL_TEMPLATES } from '../shared/catalog';
 import type { EmailOutboxItem, EmailTemplateKey, GtmAuditEvent } from '../shared/types';
+
+interface SmtpTestResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  diagnostics?: {
+    configured: boolean;
+    host: string;
+    port: number;
+    secure: boolean;
+    userMasked: string;
+    from: string;
+    passLength: number;
+  };
+}
 
 interface EmailGtmAuditViewProps {
   emailOutbox: EmailOutboxItem[];
   gtmEvents: GtmAuditEvent[];
+  adminToken?: string;
 }
 
 export const EmailGtmAuditView: React.FC<EmailGtmAuditViewProps> = ({
   emailOutbox,
-  gtmEvents
+  gtmEvents,
+  adminToken
 }) => {
   const [previewTemplateKey, setPreviewTemplateKey] = useState<EmailTemplateKey | null>(null);
+  const [testEmailTo, setTestEmailTo] = useState('');
+  const [smtpTesting, setSmtpTesting] = useState(false);
+  const [smtpResult, setSmtpResult] = useState<SmtpTestResult | null>(null);
 
   const previewTemplate = previewTemplateKey ? EMAIL_TEMPLATES[previewTemplateKey] : null;
+
+  const handleTestSmtp = async () => {
+    if (!adminToken) return;
+    setSmtpTesting(true);
+    setSmtpResult(null);
+    try {
+      const res = await fetch('/api/admin/test-smtp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({ to: testEmailTo.trim() || undefined })
+      });
+      const data = (await res.json()) as SmtpTestResult;
+      setSmtpResult(data);
+    } catch {
+      setSmtpResult({ ok: false, error: 'Erro de comunicação ao testar SMTP.' });
+    } finally {
+      setSmtpTesting(false);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -49,6 +91,67 @@ export const EmailGtmAuditView: React.FC<EmailGtmAuditViewProps> = ({
             ))}
           </div>
         </div>
+
+        {adminToken && (
+          <div className="bg-[#F9F8F4] border border-stone-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-stone-900">
+                  Diagnóstico SMTP Hostinger (Vercel)
+                </p>
+                <p className="text-[11px] text-stone-500">
+                  Valida o login ativo na Vercel sem expor sua senha e permite enviar um e-mail de teste.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="email"
+                  value={testEmailTo}
+                  onChange={e => setTestEmailTo(e.target.value)}
+                  placeholder="E-mail de teste (opcional)"
+                  className="px-3 py-1.5 rounded-lg border border-stone-300 bg-white text-xs w-52 focus:border-[#03422A] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={smtpTesting}
+                  onClick={handleTestSmtp}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{smtpTesting ? 'Testando...' : 'Testar SMTP agora'}</span>
+                </button>
+              </div>
+            </div>
+
+            {smtpResult && (
+              <div
+                className={`rounded-lg border p-3 text-xs space-y-1 ${
+                  smtpResult.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                    : 'bg-rose-50 border-rose-200 text-rose-950'
+                }`}
+              >
+                <p className="font-semibold flex items-center gap-1.5">
+                  {smtpResult.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-700 shrink-0" />
+                  )}
+                  <span>{smtpResult.ok ? smtpResult.message : smtpResult.error}</span>
+                </p>
+                {smtpResult.diagnostics && (
+                  <p className="text-[11px] font-mono opacity-85">
+                    Host: {smtpResult.diagnostics.host}:{smtpResult.diagnostics.port} · Usuário ativo:{' '}
+                    {smtpResult.diagnostics.userMasked} · Remetente: {smtpResult.diagnostics.from} · Senha:{' '}
+                    {smtpResult.diagnostics.passLength > 0
+                      ? `${smtpResult.diagnostics.passLength} caracteres`
+                      : 'vazia'}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {previewTemplate && previewTemplateKey && (
           <div className="bg-[#F9F8F4] border border-stone-200 rounded-xl p-5 space-y-3">

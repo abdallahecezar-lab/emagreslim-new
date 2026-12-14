@@ -320,15 +320,24 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       return;
     }
     setIsLoading(true);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 18000);
     try {
       const res = await fetch('/api/client/request-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail })
+        body: JSON.stringify({ email: cleanEmail }),
+        signal: controller.signal
       });
-      const data = await res.json();
+      const text = await res.text();
+      let data: { error?: string; message?: string; devPreviewCode?: string } = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        setErrorMsg(data.error || 'Não foi possível enviar o código agora.');
+        setErrorMsg(data.error || 'Não foi possível enviar o código agora. Tente novamente.');
         return;
       }
       setOtpRequested(true);
@@ -339,9 +348,14 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
       if (data.devPreviewCode) {
         setDevPreviewCode(data.devPreviewCode);
       }
-    } catch {
-      setErrorMsg('Falha de comunicação com o servidor.');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setErrorMsg('O servidor demorou para responder. Tente novamente em alguns segundos.');
+      } else {
+        setErrorMsg('Falha de comunicação com o servidor.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
