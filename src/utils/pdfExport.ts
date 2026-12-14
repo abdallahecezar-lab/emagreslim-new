@@ -3,6 +3,7 @@ import emagreslimLogo from '../assets/images/emagreslim-logo.png';
 import type { FreeMappingAnalysis } from '../shared/clinicalEngine';
 import {
   buildCompleteSubstitutionCatalog,
+  buildOnePageFridgeSummary,
   buildRichMealSheets,
   type FoodBandTone
 } from '../shared/mealBuilder';
@@ -1838,5 +1839,264 @@ export function exportAssessmentAnswersPdf(evaluation: AssessmentRecord): void {
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_|_$/g, '');
   doc.save(`EmagreSLIM_Respostas_${safeName || evaluation.id}.pdf`);
+}
+
+export function exportOnePageFridgePdf(evaluation: AssessmentRecord): void {
+  const summary = buildOnePageFridgeSummary(evaluation);
+  if (!summary) return;
+
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth(); // 210
+  const pageHeight = doc.internal.pageSize.getHeight(); // 297
+  const margin = 12;
+  const maxWidth = pageWidth - margin * 2; // 186
+
+  // Fundo editorial quente de 1 página limpa
+  paintWarmPageBackground(doc);
+
+  // Cabeçalho compacto EmagreSLIM (sem gasto calórico ou textos técnicos)
+  doc.setFillColor(3, 66, 42); // #03422A
+  doc.rect(0, 0, pageWidth, 25, 'F');
+  doc.setFillColor(115, 175, 4); // #73AF04
+  doc.rect(0, 25, pageWidth, 1.5, 'F');
+
+  let titleX = margin;
+  if (cachedLogoDataUrl) {
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(margin, 5.5, 36, 13.5, 2.2, 2.2, 'F');
+    doc.addImage(cachedLogoDataUrl, 'PNG', margin + 2, 6.8, 32, 10.7);
+    titleX = margin + 41;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text('Cardápio Prático do Dia', titleX, 12.2);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.8);
+  doc.setTextColor(225, 245, 210);
+  doc.text(
+    `${summary.memberName}  ·  ${summary.mealCount} refeições  ·  Folha Resumida`,
+    titleX,
+    18.5
+  );
+
+  let y = 32;
+
+  if (summary.manualLines && summary.manualLines.length > 0) {
+    // Caso aprovado com texto livre manual do nutricionista
+    const cardH = 200;
+    doc.setFillColor(255, 255, 255);
+    doc.setDrawColor(229, 226, 220);
+    doc.roundedRect(margin, y, maxWidth, cardH, 3.5, 3.5, 'FD');
+
+    doc.setFillColor(3, 66, 42);
+    doc.roundedRect(margin, y, maxWidth, 9.5, 3.5, 3.5, 'F');
+    doc.rect(margin, y + 6, maxWidth, 3.5, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(255, 255, 255);
+    doc.text('Cardápio Individualizado pelo Nutricionista', margin + 4.5, y + 6.4);
+
+    let lineY = y + 16;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9.5);
+    doc.setTextColor(41, 37, 36);
+    for (const rawLine of summary.manualLines) {
+      const wrapped = measureWrappedLines(doc, rawLine, maxWidth - 10, 'normal', 9.5);
+      if (lineY + wrapped.length * 4.8 > y + cardH - 5) break;
+      doc.text(wrapped, margin + 5, lineY);
+      lineY += wrapped.length * 4.8 + 2.5;
+    }
+    y += cardH + 5;
+  } else {
+    const meals = summary.meals;
+    const isThreeMeals = meals.length <= 3;
+    const isDense = meals.length >= 5;
+    const headerH = isDense ? 8.8 : 9.6;
+    const itemStep = isThreeMeals ? 8.2 : isDense ? 7.3 : 8.4;
+    const cardPadBottom = isDense ? 3.5 : 4.5;
+    const rowGap = isDense ? 4.5 : 6;
+
+    const drawMealCard = (
+      meal: (typeof meals)[number],
+      x: number,
+      topY: number,
+      w: number,
+      h: number
+    ) => {
+      // Cartão branco limpo
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(226, 223, 217);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(x, topY, w, h, 3, 3, 'FD');
+
+      // Cabeçalho verde escuro da refeição
+      doc.setFillColor(3, 66, 42);
+      doc.roundedRect(x, topY, w, headerH, 3, 3, 'F');
+      doc.rect(x, topY + headerH - 3, w, 3, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(isDense ? 9.2 : 9.8);
+      doc.setTextColor(255, 255, 255);
+      doc.text(meal.title, x + 4, topY + headerH - 2.7);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.6);
+      doc.setTextColor(209, 250, 229);
+      doc.text(meal.time, x + w - 4, topY + headerH - 2.7, { align: 'right' });
+
+      // Itens da refeição (quantidade em destaque + alimento limpo)
+      const badgeW = isThreeMeals ? 26 : 22;
+      let itemY = topY + headerH + 3.2;
+
+      meal.items.forEach((item, idx) => {
+        if (idx > 0) {
+          doc.setDrawColor(242, 240, 235);
+          doc.setLineWidth(0.2);
+          doc.line(x + 3.5, itemY - 1.7, x + w - 3.5, itemY - 1.7);
+        }
+
+        // Selo de quantidade
+        doc.setFillColor(236, 253, 245);
+        doc.setDrawColor(167, 243, 208);
+        doc.setLineWidth(0.2);
+        doc.roundedRect(x + 3.5, itemY - 0.6, badgeW, 5.4, 1.4, 1.4, 'FD');
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(isDense ? 7.6 : 8.1);
+        doc.setTextColor(3, 66, 42);
+        doc.text(item.amount, x + 3.5 + badgeW / 2, itemY + 3.1, { align: 'center' });
+
+        // Nome do alimento + nota curta
+        const foodX = x + 3.5 + badgeW + 3;
+        const availFoodW = w - (badgeW + 10);
+        const fullLabel = item.note ? `${item.food} (${item.note})` : item.food;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(isDense ? 7.9 : 8.5);
+        doc.setTextColor(28, 25, 23);
+        const clipped =
+          doc.getTextWidth(fullLabel) > availFoodW
+            ? measureWrappedLines(doc, fullLabel, availFoodW, 'normal', isDense ? 7.9 : 8.5)[0]
+            : fullLabel;
+        doc.text(clipped, foodX, itemY + 3.1);
+
+        itemY += itemStep;
+      });
+    };
+
+    if (isThreeMeals) {
+      for (const meal of meals) {
+        const h = headerH + 3.5 + meal.items.length * itemStep + cardPadBottom;
+        drawMealCard(meal, margin, y, maxWidth, h);
+        y += h + rowGap;
+      }
+    } else {
+      const colGap = 5.5;
+      const colW = (maxWidth - colGap) / 2;
+      for (let i = 0; i < meals.length; i += 2) {
+        const leftMeal = meals[i];
+        const rightMeal = meals[i + 1];
+        const maxItems = Math.max(leftMeal.items.length, rightMeal ? rightMeal.items.length : 0);
+        const rowH = headerH + 3.5 + maxItems * itemStep + cardPadBottom;
+
+        if (rightMeal) {
+          drawMealCard(leftMeal, margin, y, colW, rowH);
+          drawMealCard(rightMeal, margin + colW + colGap, y, colW, rowH);
+        } else {
+          drawMealCard(leftMeal, margin, y, maxWidth, rowH);
+        }
+        y += rowH + rowGap;
+      }
+    }
+  }
+
+  // Bloco de Hidratação posicionado de forma equilibrada acima do rodapé
+  const waterBoxH = 26;
+  const waterY = Math.min(Math.max(y + 1, 236), pageHeight - 46);
+
+  if (summary.hasFluidRestriction) {
+    doc.setFillColor(255, 251, 235);
+    doc.setDrawColor(253, 230, 138);
+    doc.roundedRect(margin, waterY, maxWidth, waterBoxH, 3, 3, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9.5);
+    doc.setTextColor(146, 64, 14);
+    doc.text('HIDRATAÇÃO · RESTRIÇÃO HÍDRICA DECLARADA', margin + 5, waterY + 9);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(
+      'Siga exclusivamente o volume de líquidos orientado pelo seu médico e nutricionista.',
+      margin + 5,
+      waterY + 17
+    );
+  } else {
+    doc.setFillColor(240, 249, 255);
+    doc.setDrawColor(186, 230, 253);
+    doc.setLineWidth(0.35);
+    doc.roundedRect(margin, waterY, maxWidth, waterBoxH, 3, 3, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(3, 105, 161);
+    doc.text('ÁGUA DO DIA', margin + 5, waterY + 7.2);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(12, 74, 110);
+    doc.text(
+      `${summary.waterTotalLiters} L  (${summary.waterTotalCups} copos de 250 ml)`,
+      margin + 32,
+      waterY + 7.2
+    );
+
+    // 4 mini-blocos de horários da água
+    const slotGap = 3.5;
+    const slotW = (maxWidth - 10 - slotGap * 3) / 4;
+    summary.waterPeriods.forEach((p, idx) => {
+      const sx = margin + 5 + idx * (slotW + slotGap);
+      const sy = waterY + 11.2;
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(224, 242, 254);
+      doc.roundedRect(sx, sy, slotW, 11.5, 2, 2, 'FD');
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7);
+      doc.setTextColor(100, 116, 139);
+      doc.text(p.label, sx + slotW / 2, sy + 4.4, { align: 'center' });
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.8);
+      doc.setTextColor(3, 105, 161);
+      doc.text(p.amount, sx + slotW / 2, sy + 9.4, { align: 'center' });
+    });
+  }
+
+  // Aviso de rodapé (direcionando para o Plano Completo)
+  const footerBoxY = pageHeight - 16.5;
+  doc.setFillColor(236, 253, 245);
+  doc.setDrawColor(167, 243, 208);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(margin, footerBoxY, maxWidth, 9.2, 2.2, 2.2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(3, 66, 42);
+  doc.text(summary.footerNote, pageWidth / 2, footerBoxY + 5.7, { align: 'center' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(120, 113, 108);
+  doc.text('EmagreSLIM · Cardápio Resumido de 1 Folha · www.emagreslim.com.br', pageWidth / 2, pageHeight - 3.2, {
+    align: 'center'
+  });
+
+  const safeName = evaluation.memberName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  doc.save(`EmagreSLIM_Dieta_Resumida_1Folha_${safeName || evaluation.id}.pdf`);
 }
 
