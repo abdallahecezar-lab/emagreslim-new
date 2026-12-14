@@ -757,8 +757,60 @@ function buildPlanDeliveredEmailHtml(record: AssessmentRecord, baseUrl: string):
   `;
 }
 
+function cleanEnvValue(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getSmtpConfig(): {
+  configured: boolean;
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  from: string;
+} {
+  const rawHost = cleanEnvValue(process.env.SMTP_HOST) || 'smtp.hostinger.com';
+  const host = rawHost.toLowerCase() === 'mtp.hostinger.com' ? 'smtp.hostinger.com' : rawHost;
+  const portRaw = Number(cleanEnvValue(process.env.SMTP_PORT) || '465');
+  const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 465;
+  const user = cleanEnvValue(process.env.SMTP_USER);
+  const pass = cleanEnvValue(process.env.SMTP_PASS);
+  const from = cleanEnvValue(process.env.SMTP_FROM_EMAIL) || (user ? `EmagreSLIM <${user}>` : '');
+  return {
+    configured: Boolean(user && pass),
+    host,
+    port,
+    user,
+    pass,
+    from
+  };
+}
+
+function resolveEmailTemplate(templateKey: EmailTemplateKey): { subject: string; body: string } {
+  const found = EMAIL_TEMPLATES[templateKey];
+  if (found && found.subject && found.body) return found;
+  if (templateKey === 'client_access_code') {
+    return {
+      subject: 'EmagreSLIM — Seu código de acesso seguro',
+      body:
+        'Olá {{memberName}}, use o código de 6 dígitos abaixo para acessar sua Área do Cliente EmagreSLIM (dietas, PDFs, reavaliações e painel de afiliado). Se você não solicitou este código, pode ignorar este e-mail.'
+    };
+  }
+  return {
+    subject: 'EmagreSLIM — Atualização do seu atendimento',
+    body: 'Olá {{memberName}}, há uma nova atualização disponível na sua Área do Cliente EmagreSLIM.'
+  };
+}
+
 function isSmtpConfigured(): boolean {
-  return Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim());
+  return getSmtpConfig().configured;
 }
 
 function isEmailProviderConfigured(): boolean {
@@ -777,7 +829,7 @@ async function sendRealEmail(params: {
   provider?: 'smtp' | 'resend';
   errorDetail?: string;
 }> {
-  const tpl = EMAIL_TEMPLATES[params.templateKey];
+  const tpl = resolveEmailTemplate(params.templateKey);
   const safeName = escapeHtml(params.memberName);
   const safeBody = escapeHtml(
     tpl.body
@@ -801,31 +853,24 @@ async function sendRealEmail(params: {
     </div>
   `;
 
-  // 1. Prioridade: SMTP próprio (ex.: Hostinger contato@emagreslim.com.br)
-  if (isSmtpConfigured()) {
-    const rawHost = process.env.SMTP_HOST?.trim() || 'smtp.hostinger.com';
-    const host = rawHost.toLowerCase() === 'mtp.hostinger.com' ? 'smtp.hostinger.com' : rawHost;
-    const portRaw = Number(process.env.SMTP_PORT || '465');
-    const port = Number.isFinite(portRaw) && portRaw > 0 ? portRaw : 465;
-    const user = process.env.SMTP_USER!.trim();
-    const pass = process.env.SMTP_PASS!.trim();
-    const from = process.env.SMTP_FROM_EMAIL?.trim() || `EmagreSLIM <${user}>`;
-
+  // 1. Prioridade: SMTP próprio (ex.: Hostinger suporte@emagreslim.com.br)
+  const smtp = getSmtpConfig();
+  if (smtp.configured) {
     try {
       const transporter = nodemailer.createTransport({
-        host,
-        port,
-        secure: port === 465,
-        auth: { user, pass },
-        connectionTimeout: 10000,
-        greetingTimeout: 10000,
-        socketTimeout: 15000
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.port === 465,
+        auth: { user: smtp.user, pass: smtp.pass },
+        connectionTimeout: 6000,
+        greetingTimeout: 6000,
+        socketTimeout: 8000
       });
 
       await transporter.sendMail({
-        from,
+        from: smtp.from,
         to: params.to,
-        replyTo: user,
+        replyTo: smtp.user,
         subject: params.subject,
         html
       });
@@ -892,7 +937,7 @@ async function enqueueIdempotentEmail(
   if (existing) {
     return null;
   }
-  const tpl = EMAIL_TEMPLATES[params.templateKey];
+  const tpl = resolveEmailTemplate(params.templateKey);
   const safeSubject = tpl.subject.replace(
     '{{assessmentNumber}}',
     String(params.assessmentNumber ?? 1)
@@ -3066,83 +3111,170 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
   // =========================================================================
   // ÁREA DO CLIENTE — Autenticação por Código de 6 dígitos (OTP por e-mail)
   // =========================================================================
-  app.post('/api/client/request-code', async (req, res) => {
-    const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
-    const emailNorm = rawEmail.toLowerCase();
-    if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
-      res.status(400).json({ error: 'Informe um e-mail válido para receber seu código de acesso.' });
-      return;
-    }
+  app.post('/api/admin/test-smtp', requireAdmin, async (req, res) => {
+    const smtp = getSmtpConfig();
+    const maskEmail = (email: string) => {
+      const parts = email.split('@');
+      if (parts.length !== 2) return email ? `${email.slice(0, 2)}***` : '(vazio)';
+      const local = parts[0];
+      const visible = local.length <= 3 ? local.slice(0, 1) : local.slice(0, 3);
+      return `${visible}***@${parts[1]}`;
+    };
 
-    const state = await loadStore();
-    if (!state.clientOtpCodes) state.clientOtpCodes = {};
+    const diagnostics = {
+      configured: smtp.configured,
+      host: smtp.host,
+      port: smtp.port,
+      secure: smtp.port === 465,
+      userMasked: maskEmail(smtp.user),
+      from: smtp.from || '(vazio)',
+      passLength: smtp.pass.length
+    };
 
-    const syncedLeads = buildSyncedLeads(state);
-    const matchedLead = syncedLeads.find(l => l.email.trim().toLowerCase() === emailNorm);
-    const matchedAssessment = state.assessments.find(a => a.email.trim().toLowerCase() === emailNorm);
-    const matchedDraft = Object.values(state.drafts || {}).find(
-      d => d.email.trim().toLowerCase() === emailNorm
-    );
-    const matchedAffiliate = state.affiliates?.[emailNorm];
-
-    const hasAccount = Boolean(matchedLead || matchedAssessment || matchedDraft || matchedAffiliate);
-    const genericMsg =
-      'Se este e-mail possuir avaliação, plano ou cadastro de parceiro no EmagreSLIM, enviamos um código de 6 dígitos para sua caixa de entrada.';
-
-    if (!hasAccount) {
-      res.json({ ok: true, message: genericMsg });
-      return;
-    }
-
-    const existingOtp = state.clientOtpCodes[emailNorm];
-    if (existingOtp && Date.now() - existingOtp.sentAt < 30_000) {
-      res.status(429).json({
-        error: 'Aguarde 30 segundos antes de solicitar um novo código.'
+    if (!smtp.configured) {
+      res.json({
+        ok: false,
+        diagnostics,
+        error: 'SMTP_USER ou SMTP_PASS não configurados no ambiente da Vercel (Production).'
       });
       return;
     }
 
-    const code = String(crypto.randomInt(100000, 1000000));
-    state.clientOtpCodes[emailNorm] = {
-      codeHash: hashClientOtp(emailNorm, code),
-      expiresAt: Date.now() + 15 * 60 * 1000,
-      attempts: 0,
-      sentAt: Date.now()
-    };
+    const testTo = typeof req.body?.to === 'string' && req.body.to.includes('@') ? req.body.to.trim() : '';
 
-    const memberName =
-      matchedAssessment?.memberName ||
-      matchedDraft?.memberName ||
-      matchedLead?.memberName ||
-      matchedAffiliate?.memberName ||
-      'Membro';
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.port === 465,
+        auth: { user: smtp.user, pass: smtp.pass },
+        connectionTimeout: 6000,
+        greetingTimeout: 6000,
+        socketTimeout: 8000
+      });
 
-    const otpHtml = `
-      <div style="margin: 20px 0; padding: 20px; background: #F9F8F4; border: 1px solid #d6d3d1; border-radius: 10px; text-align: center;">
-        <p style="font-size: 12px; color: #57534e; margin: 0 0 8px 0; text-transform: uppercase; letter-spacing: 1px;">
-          Código de Acesso (válido por 15 minutos)
-        </p>
-        <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #03422A; margin: 0; font-family: monospace;">
-          ${escapeHtml(code)}
-        </p>
-      </div>
-    `;
+      await transporter.verify();
 
-    await enqueueIdempotentEmail(state, {
-      idempotencyKey: `client_otp:${emailNorm}:${Date.now()}`,
-      recipientEmail: emailNorm,
-      memberName,
-      templateKey: 'client_access_code',
-      extraHtml: otpHtml
-    });
+      if (testTo) {
+        await transporter.sendMail({
+          from: smtp.from,
+          to: testTo,
+          replyTo: smtp.user,
+          subject: 'EmagreSLIM — Teste de Conexão SMTP Confirmado',
+          html: `<p style="font-family: Arial, sans-serif;">Conexão SMTP Hostinger validada com sucesso a partir da Vercel (${escapeHtml(smtp.host)}:${smtp.port}).</p>`
+        });
+      }
 
-    await saveStore(state);
-    const isDevNoEmail = !isEmailProviderConfigured() && process.env.NODE_ENV !== 'production';
-    res.json({
-      ok: true,
-      message: genericMsg,
-      ...(isDevNoEmail ? { devPreviewCode: code } : {})
-    });
+      res.json({
+        ok: true,
+        diagnostics,
+        message: testTo
+          ? `Conexão SMTP OK e e-mail de teste enviado para ${testTo}!`
+          : 'Autenticação SMTP Hostinger validada com sucesso!'
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro desconhecido no SMTP';
+      res.json({
+        ok: false,
+        diagnostics,
+        error: msg
+      });
+    }
+  });
+
+  app.post('/api/client/request-code', async (req, res) => {
+    try {
+      const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+      const emailNorm = rawEmail.toLowerCase();
+      if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+        res.status(400).json({ error: 'Informe um e-mail válido para receber seu código de acesso.' });
+        return;
+      }
+
+      const state = await loadStore();
+      if (!state.clientOtpCodes) state.clientOtpCodes = {};
+
+      const syncedLeads = buildSyncedLeads(state);
+      const matchedLead = syncedLeads.find(l => l.email.trim().toLowerCase() === emailNorm);
+      const matchedAssessment = state.assessments.find(a => a.email.trim().toLowerCase() === emailNorm);
+      const matchedDraft = Object.values(state.drafts || {}).find(
+        d => d.email.trim().toLowerCase() === emailNorm
+      );
+      const matchedAffiliate = state.affiliates?.[emailNorm];
+
+      const hasAccount = Boolean(matchedLead || matchedAssessment || matchedDraft || matchedAffiliate);
+      const genericMsg =
+        'Se este e-mail possuir avaliação, plano ou cadastro de parceiro no EmagreSLIM, enviamos um código de 6 dígitos para sua caixa de entrada.';
+
+      if (!hasAccount) {
+        res.json({ ok: true, message: genericMsg });
+        return;
+      }
+
+      const existingOtp = state.clientOtpCodes[emailNorm];
+      if (existingOtp && Date.now() - existingOtp.sentAt < 30_000) {
+        res.status(429).json({
+          error: 'Aguarde 30 segundos antes de solicitar um novo código.'
+        });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      state.clientOtpCodes[emailNorm] = {
+        codeHash: hashClientOtp(emailNorm, code),
+        expiresAt: Date.now() + 15 * 60 * 1000,
+        attempts: 0,
+        sentAt: Date.now()
+      };
+
+      const memberName =
+        matchedAssessment?.memberName ||
+        matchedDraft?.memberName ||
+        matchedLead?.memberName ||
+        matchedAffiliate?.memberName ||
+        'Membro';
+
+      const otpHtml = `
+        <div style="margin: 20px 0; padding: 20px; background: #F9F8F4; border: 1px solid #d6d3d1; border-radius: 10px; text-align: center;">
+          <p style="font-size: 12px; color: #57534e; margin: 0 0 8px 0; text-transform: uppercase; letter-spacing: 1px;">
+            Código de Acesso (válido por 15 minutos)
+          </p>
+          <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px; color: #03422A; margin: 0; font-family: monospace;">
+            ${escapeHtml(code)}
+          </p>
+        </div>
+      `;
+
+      const outboxItem = await enqueueIdempotentEmail(state, {
+        idempotencyKey: `client_otp:${emailNorm}:${Date.now()}`,
+        recipientEmail: emailNorm,
+        memberName,
+        templateKey: 'client_access_code',
+        extraHtml: otpHtml
+      });
+
+      await saveStore(state);
+
+      if (outboxItem && outboxItem.deliveryStatus === 'failed') {
+        res.status(503).json({
+          error:
+            'Nosso servidor de e-mail está temporariamente indisponível para entregar o código. Tente novamente em instantes ou fale com o suporte.'
+        });
+        return;
+      }
+
+      const isDevNoEmail = !isEmailProviderConfigured() && process.env.NODE_ENV !== 'production';
+      res.json({
+        ok: true,
+        message: genericMsg,
+        ...(isDevNoEmail ? { devPreviewCode: code } : {})
+      });
+    } catch (err) {
+      console.error('Error in /api/client/request-code:', err);
+      res.status(500).json({
+        error: 'Não foi possível gerar seu código de acesso agora. Tente novamente em instantes.'
+      });
+    }
   });
 
   app.post('/api/client/verify-code', async (req, res) => {
