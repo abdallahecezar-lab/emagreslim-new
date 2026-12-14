@@ -1289,7 +1289,11 @@ export default function App() {
             )}
 
             {isAdminAuthenticated && activeTab === 'email_gtm_audit' && (
-              <EmailGtmAuditView emailOutbox={emailOutbox} gtmEvents={gtmEvents} />
+              <EmailGtmAuditView
+                emailOutbox={emailOutbox}
+                gtmEvents={gtmEvents}
+                adminToken={adminToken || undefined}
+              />
             )}
 
             {isAdminAuthenticated && activeTab === 'tech_architecture' && <ArchitectureSpecsView />}
