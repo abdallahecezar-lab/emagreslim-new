@@ -390,6 +390,17 @@ Por favor, responda diretamente a este e-mail com essa informação para darmos 
 
 Atenciosamente,
 Equipe Clínica EmagreSLIM — Nutrição Baseada em Evidências`
+  },
+  client_access_code: {
+    subject: 'EmagreSLIM — Seu código de acesso à Área do Cliente',
+    body: `Olá, {{memberName}}!
+
+Recebemos sua solicitação para entrar na Área do Cliente EmagreSLIM e acessar seus planos alimentares, PDFs e histórico de avaliações.
+
+Use o código de 6 dígitos abaixo (válido por 15 minutos). Se você não solicitou este acesso, basta ignorar esta mensagem.
+
+Atenciosamente,
+Equipe Clínica EmagreSLIM — Nutrição Baseada em Evidências`
   }
 };
 
