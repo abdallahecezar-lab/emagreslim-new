@@ -89,10 +89,52 @@ function getAllergenFlags(evaluation: AssessmentRecord) {
   };
 }
 
-export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet[] {
-  const prescription = evaluation.engineResult.prescription;
-  if (!prescription) return [];
+export interface FridgeMealItem {
+  amount: string;
+  food: string;
+  note?: string;
+}
 
+export interface FridgeMealCard {
+  id: string;
+  title: string;
+  time: string;
+  items: FridgeMealItem[];
+}
+
+export interface OnePageFridgeSummary {
+  memberName: string;
+  mealCount: number;
+  meals: FridgeMealCard[];
+  waterTotalMl: number;
+  waterTotalLiters: string;
+  waterTotalCups: number;
+  waterPeriods: { label: string; amount: string }[];
+  hasFluidRestriction: boolean;
+  footerNote: string;
+  manualLines?: string[];
+}
+
+function computeBreakfastEggSplit(protGrams: number, fatGrams: number): {
+  whites: number;
+  yolks: number;
+  label: string;
+  totalGrams: number;
+} {
+  // Referência TACO: 1 gema média ≈ 16g (~2,7g prot, ~5g gord) · 1 clara média ≈ 33g (~3,6g prot, 0g gord)
+  const yolks = Math.max(1, Math.min(3, Math.round(fatGrams / 16)));
+  const remainingWhiteG = Math.max(33, protGrams - yolks * 16);
+  const whites = Math.max(yolks, Math.min(7, Math.round(remainingWhiteG / 33)));
+  const totalGrams = whites * 33 + yolks * 16;
+  const label =
+    whites === yolks
+      ? `${yolks} ${yolks === 1 ? 'ovo inteiro' : 'ovos inteiros'} (${whites} claras + ${yolks} ${yolks === 1 ? 'gema' : 'gemas'})`
+      : `${whites} claras de ovo + ${yolks} ${yolks === 1 ? 'gema' : 'gemas'}`;
+  return { whites, yolks, label, totalGrams };
+}
+
+function computeMealMetrics(evaluation: AssessmentRecord) {
+  const prescription = evaluation.engineResult.prescription!;
   const flags = getAllergenFlags(evaluation);
   const targetKcal = prescription.targetKcal || 1800;
   const totalProtein = prescription.macros.proteinG || 120;
@@ -103,11 +145,178 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       ? prescription.meals.length
       : evaluation.input.preferredMealCount || 4;
 
-  // Fator de escala relativo a um plano padrão de 1800 kcal (suporta protocolo esportivo 2,2 g/kg com redistribuição de carboidratos)
-  const kcalScale = Math.max(0.75, Math.min(1.55, targetKcal / 1800));
-  const protScale = Math.max(0.75, Math.min(1.85, totalProtein / 120));
-  const carbScale = Math.max(0.58, Math.min(1.6, totalCarbs / 180));
-  const fatScale = Math.max(0.72, Math.min(1.5, totalFat / 55));
+  // Fator de escala relativo ao plano de referência (1800 kcal · 120g P · 180g C · 55g G em 4 refeições)
+  const kcalScale = Math.max(0.72, Math.min(1.55, targetKcal / 1800));
+  const protScale = Math.max(0.72, Math.min(1.85, totalProtein / 120));
+  const carbScale = Math.max(0.55, Math.min(1.65, totalCarbs / 180));
+  const fatScale = Math.max(0.7, Math.min(1.55, totalFat / 55));
+
+  // Pesos das refeições conforme quantidade de refeições (3, 4, 5 ou 6)
+  const splitWeights: Record<
+    number,
+    { breakfast: number; morning?: number; lunch: number; afternoon?: number; dinner: number; supper?: number }
+  > = {
+    3: { breakfast: 0.28, lunch: 0.39, dinner: 0.33 },
+    4: { breakfast: 0.24, lunch: 0.34, afternoon: 0.14, dinner: 0.28 },
+    5: { breakfast: 0.21, morning: 0.1, lunch: 0.31, afternoon: 0.13, dinner: 0.25 },
+    6: { breakfast: 0.19, morning: 0.09, lunch: 0.29, afternoon: 0.12, dinner: 0.23, supper: 0.08 }
+  };
+  const weights = splitWeights[mealCount] || splitWeights[4];
+
+  // Compensação por densidade de refeições (garante que 3, 4, 5 ou 6 refeições somem o mesmo total calórico/proteico do dia!)
+  const bfDensity = weights.breakfast / 0.24;
+  const lunchDensity = weights.lunch / 0.34;
+  const afDensity = (weights.afternoon || 0.14) / 0.14;
+  const dinnerDensity = weights.dinner / 0.28;
+  const msDensity = (weights.morning || 0.1) / 0.1;
+  const supperDensity = (weights.supper || 0.08) / 0.08;
+
+  // Café da manhã
+  const bfFruitG = roundTo5(175 * carbScale * bfDensity, 100);
+  const bfCarb3G = roundTo5(50 * carbScale * bfDensity, 30);
+  const bfProtBaseG = roundTo5(135 * protScale * bfDensity, 85);
+  const bfFatG = roundTo5(32 * fatScale * bfDensity, 16);
+  const eggSplit = computeBreakfastEggSplit(bfProtBaseG, bfFatG);
+  const bfWheyG = roundTo5(25 * protScale * bfDensity, 20);
+  const bfYogurtG = roundTo5(180 * protScale * bfDensity, 140);
+  const bfTunaOrTurkeyG = roundTo5(65 * protScale * bfDensity, 45);
+  const bfCheeseG = roundTo5(80 * protScale * bfDensity, 55);
+  const bfTofuG = roundTo5(120 * protScale * bfDensity, 85);
+  const bfNutsG = roundTo5(20 * fatScale * bfDensity, 12);
+  const bfAvocadoG = roundTo5(80 * fatScale * bfDensity, 55);
+  const bfFlaxG = roundTo5(18 * fatScale * bfDensity, 12);
+  const bfPeanutButterG = roundTo5(18 * fatScale * bfDensity, 12);
+
+  // Lanche da manhã (5 ou 6 refeições)
+  const msFruitG = roundTo5(150 * carbScale * msDensity, 100);
+  const msYogurtG = roundTo5(140 * protScale * msDensity, 110);
+  const msWheyG = roundTo5(20 * protScale * msDensity, 15);
+  const msNutsG = roundTo5(15 * fatScale * msDensity, 10);
+
+  // Almoço
+  const lunchVeggiesG = roundTo5(210 * kcalScale * lunchDensity, 160);
+  const lunchCarb2G = roundTo5(180 * carbScale * lunchDensity, 110);
+  const lunchProtG = roundTo5(130 * protScale * lunchDensity, 90);
+  const lunchFruitG = roundTo5(115 * carbScale * lunchDensity, 85);
+  const lunchOilG = Math.max(5, Math.round(10 * fatScale * lunchDensity));
+
+  // Lanche da tarde (4, 5 ou 6 refeições)
+  const afFruitG = roundTo5(170 * carbScale * afDensity, 110);
+  const afCarb3G = roundTo5(38 * carbScale * afDensity, 25);
+  const afProtG = roundTo5(150 * protScale * afDensity, 110);
+  const afWheyG = roundTo5(25 * protScale * afDensity, 20);
+  const afEggsCount = Math.max(2, Math.min(4, Math.round(2 * protScale * afDensity)));
+  const afNutsG = roundTo5(12 * fatScale * afDensity, 10);
+
+  // Jantar
+  const dinnerVeggiesG = roundTo5(210 * kcalScale * dinnerDensity, 160);
+  const dinnerCarb2G = roundTo5(135 * carbScale * dinnerDensity, 85);
+  const dinnerProtG = roundTo5(125 * protScale * dinnerDensity, 90);
+  const dinnerOilG = Math.max(5, Math.round(9 * fatScale * dinnerDensity));
+
+  // Ceia (6 refeições)
+  const supperFruitG = roundTo5(115 * carbScale * supperDensity, 85);
+  const supperYogurtG = roundTo5(120 * protScale * supperDensity, 100);
+  const supperSeedsG = roundTo5(15 * fatScale * supperDensity, 10);
+
+  return {
+    prescription,
+    flags,
+    targetKcal,
+    totalProtein,
+    totalCarbs,
+    totalFat,
+    mealCount,
+    weights,
+    protScale,
+    carbScale,
+    fatScale,
+    bfFruitG,
+    bfCarb3G,
+    bfProtBaseG,
+    bfFatG,
+    eggSplit,
+    bfWheyG,
+    bfYogurtG,
+    bfTunaOrTurkeyG,
+    bfCheeseG,
+    bfTofuG,
+    bfNutsG,
+    bfAvocadoG,
+    bfFlaxG,
+    bfPeanutButterG,
+    msFruitG,
+    msYogurtG,
+    msWheyG,
+    msNutsG,
+    lunchVeggiesG,
+    lunchCarb2G,
+    lunchProtG,
+    lunchFruitG,
+    lunchOilG,
+    afFruitG,
+    afCarb3G,
+    afProtG,
+    afWheyG,
+    afEggsCount,
+    afNutsG,
+    dinnerVeggiesG,
+    dinnerCarb2G,
+    dinnerProtG,
+    dinnerOilG,
+    supperFruitG,
+    supperYogurtG,
+    supperSeedsG
+  };
+}
+
+export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet[] {
+  const prescription = evaluation.engineResult.prescription;
+  if (!prescription) return [];
+
+  const m = computeMealMetrics(evaluation);
+  const {
+    flags,
+    targetKcal,
+    totalProtein,
+    mealCount,
+    weights,
+    bfFruitG,
+    bfCarb3G,
+    bfProtBaseG,
+    bfFatG,
+    eggSplit,
+    bfWheyG,
+    bfYogurtG,
+    bfTunaOrTurkeyG,
+    bfCheeseG,
+    bfTofuG,
+    bfNutsG,
+    bfAvocadoG,
+    bfFlaxG,
+    bfPeanutButterG,
+    msFruitG,
+    msYogurtG,
+    msWheyG,
+    msNutsG,
+    lunchVeggiesG,
+    lunchCarb2G,
+    lunchProtG,
+    lunchFruitG,
+    lunchOilG,
+    afFruitG,
+    afCarb3G,
+    afProtG,
+    afWheyG,
+    afEggsCount,
+    dinnerVeggiesG,
+    dinnerCarb2G,
+    dinnerProtG,
+    dinnerOilG,
+    supperFruitG,
+    supperYogurtG,
+    supperSeedsG
+  } = m;
 
   // Listas ricas de alimentos por classe (filtradas por alergias/preferências)
   const fruitsClass1List =
@@ -127,35 +336,12 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
     ? 'Arroz (branco, parboilizado ou integral), Feijão (carioca, preto, fradinho ou branco), Lentilha, Grão-de-bico, Ervilha, Batata inglesa, Batata-doce, Mandioquinha (baroa), Mandioca/Aipim, Inhame, Cará, Cuscuz de milho, Quinoa e Milho verde.'
     : 'Arroz (branco, parboilizado ou integral), Feijão (carioca, preto, fradinho ou branco), Lentilha, Grão-de-bico, Ervilha, Batata inglesa, Batata-doce, Mandioquinha (baroa), Mandioca/Aipim, Inhame, Cará, Macarrão cozido, Cuscuz de milho, Quinoa e Milho verde.';
 
-  // Pesos das refeições conforme quantidade de refeições (3, 4, 5 ou 6)
-  const splitWeights: Record<number, { breakfast: number; morning?: number; lunch: number; afternoon?: number; dinner: number; supper?: number }> = {
-    3: { breakfast: 0.28, lunch: 0.39, dinner: 0.33 },
-    4: { breakfast: 0.24, lunch: 0.34, afternoon: 0.14, dinner: 0.28 },
-    5: { breakfast: 0.21, morning: 0.1, lunch: 0.31, afternoon: 0.13, dinner: 0.25 },
-    6: { breakfast: 0.19, morning: 0.09, lunch: 0.29, afternoon: 0.12, dinner: 0.23, supper: 0.08 }
-  };
-  const weights = splitWeights[mealCount] || splitWeights[4];
-
   // ========= 1. CAFÉ DA MANHÃ =========
-  const bfFruitG = roundTo5(180 * carbScale, 120);
-  const bfCarb3G = roundTo5(55 * carbScale, 35);
-  const bfProtBaseG = roundTo5(135 * protScale, 90); // ~3 ovos inteiros ou claras
-  const bfFatG = roundTo5(35 * fatScale, 20);
-  const bfWheyG = roundTo5(25 * protScale, 20);
-  const bfYogurtG = roundTo5(190 * protScale, 150);
-  const bfTunaOrTurkeyG = roundTo5(65 * protScale, 50);
-  const bfCheeseG = roundTo5(85 * protScale, 60);
-  const bfTofuG = roundTo5(120 * protScale, 90);
-  const bfNutsG = roundTo5(20 * fatScale, 15);
-  const bfAvocadoG = roundTo5(80 * fatScale, 60);
-  const bfFlaxG = roundTo5(20 * fatScale, 15);
-  const bfPeanutButterG = roundTo5(18 * fatScale, 15);
-
   const breakfastProtBase = flags.noEggs
     ? flags.noLactose
       ? 'Tofu firme mexido com cúrcuma ou proteína vegetal (preparar em frigideira antiaderente com fio mínimo de azeite).'
       : 'Iogurte natural/proteico ou queijo cottage/ricota fresca.'
-    : 'Ovos inteiros ou claras de ovo (cozidos, pochê ou mexidos na frigideira apenas com um fio mínimo de óleo ou azeite — pequena dose não compromete o resultado).';
+    : `Ovos inteiros e claras (${eggSplit.label} — cozidos, pochê ou mexidos em frigideira antiaderente com fio mínimo de azeite).`;
 
   const breakfastProtRows: SubstituteRow[] = [
     ...(!flags.noLactose
@@ -205,17 +391,19 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       {
         label: 'Escolha 1 opção ou faça um mix de Carboidrato Classe 3 (Base)',
         gramsLabel: `${bfCarb3G} g`,
-        measureHint: 'ex.: 1 pão francês ou 3 col. sopa aveia/tapioca'
+        measureHint: flags.noGluten ? 'ex.: tapioca, cuscuz ou aveia s/ glúten' : 'ex.: 1 pão francês ou 3 col. sopa aveia/tapioca'
       },
       {
         label: 'Escolha sua Fonte de Proteína',
         gramsLabel: flags.noEggs ? `${bfTofuG} g` : `${bfProtBaseG} g`,
-        measureHint: flags.noEggs ? 'ou substituto da tabela abaixo' : '~2 a 3 ovos médios ou substituto abaixo'
+        measureHint: flags.noEggs ? 'ou substituto da tabela abaixo' : `${eggSplit.label} (ou substituto abaixo)`
       },
       {
         label: 'Escolha sua Fonte de Gordura Boa',
         gramsLabel: flags.noEggs ? `${bfNutsG} g` : `${bfFatG} g`,
-        measureHint: flags.noEggs ? 'castanhas, abacate ou linhaça' : 'própria gema dos ovos ou substituto abaixo'
+        measureHint: flags.noEggs
+          ? 'castanhas, abacate ou linhaça'
+          : `${eggSplit.yolks} ${eggSplit.yolks === 1 ? 'gema' : 'gemas'} dos ovos (ou substituto abaixo)`
       }
     ],
     howToBuild:
@@ -241,7 +429,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
         title: 'Fonte de Gordura Boa',
         itemsText: flags.noEggs
           ? 'Azeite extravirgem (1 col. chá) ou qualquer opção equivalente da tabela de gorduras abaixo.'
-          : 'A própria gema dos ovos inteiros (ou, se usar apenas claras/whey, escolha uma opção da tabela de gorduras abaixo).'
+          : 'A própria gema dos ovos (ou, se usar apenas claras/whey, escolha uma opção equivalente da tabela de gorduras abaixo).'
       }
     ],
     substituteTables: [
@@ -265,16 +453,15 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
   };
 
   // ========= 2. LANCHE DA MANHÃ (se 5 ou 6 refeições) =========
-  const msFruitG = roundTo5(160 * carbScale, 110);
   const msProtRows: SubstituteRow[] = [
     ...(!flags.noLactose && !flags.noFridge
-      ? [{ name: 'Iogurte Natural Desnatado ou Proteico', grams: `${roundTo5(150 * protScale, 120)} g`, measureHint: '1 pote' }]
+      ? [{ name: 'Iogurte Natural Desnatado ou Proteico', grams: `${msYogurtG} g`, measureHint: '1 pote' }]
       : []),
     ...(!flags.noLactose
-      ? [{ name: 'Whey Protein batido com água', grams: `${roundTo5(20 * protScale, 15)} g`, measureHint: '3/4 scoop' }]
-      : [{ name: 'Proteína Vegetal com água', grams: `${roundTo5(20 * protScale, 15)} g`, measureHint: '3/4 scoop' }]),
+      ? [{ name: 'Whey Protein batido com água', grams: `${msWheyG} g`, measureHint: '~1 scoop' }]
+      : [{ name: 'Proteína Vegetal com água', grams: `${msWheyG} g`, measureHint: '~1 scoop' }]),
     ...(!flags.noEggs ? [{ name: 'Ovos cozidos', grams: '90 g', measureHint: '2 unidades médias' }] : []),
-    ...(!flags.noNuts ? [{ name: 'Mix de Castanhas ou Amêndoas (sem sal)', grams: `${roundTo5(15 * fatScale, 15)} g`, measureHint: '1 punhado pequeno' }] : [])
+    ...(!flags.noNuts ? [{ name: 'Mix de Castanhas ou Amêndoas (sem sal)', grams: `${msNutsG} g`, measureHint: '1 punhado pequeno' }] : [])
   ];
 
   const morningSnackSheet: RichMealSheet = {
@@ -292,8 +479,8 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       },
       {
         label: 'Adicione 1 opção leve de Saciedade (Proteína ou Fibra/Gordura boa)',
-        gramsLabel: flags.noFridge ? '20 g' : '120 a 150 g',
-        measureHint: flags.noFridge ? 'castanhas, aveia ou chia (fora da geladeira)' : 'iogurte, whey ou 2 ovos cozidos'
+        gramsLabel: flags.noFridge ? `${msWheyG} g` : `${msYogurtG} g`,
+        measureHint: flags.noFridge ? 'whey/proteína vegetal ou castanhas (fora da geladeira)' : 'iogurte, whey ou 2 ovos cozidos'
       }
     ],
     howToBuild:
@@ -324,33 +511,27 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
     ]
   };
 
-  // ========= 3. ALMOÇO (ALTO VOLUME DE FOLHAS + VERDURAS + MIX CLASSE 2 + PROTEÍNA) =========
-  const lunchVeggiesG = roundTo5(220 * kcalScale, 180);
-  const lunchCarb2G = roundTo5(180 * carbScale, 120); // Ex: 100g arroz + 80g feijão
-  const lunchProtG = roundTo5(135 * protScale, 100); // peso cozido/grelhado
-  const lunchFruitG = roundTo5(120 * carbScale, 90);
-  const lunchOilG = Math.max(5, Math.round(8 * fatScale));
-
+  // ========= 3. ALMOÇO =========
   const lunchProtRows: SubstituteRow[] = [
     ...(!flags.isVegetarian
       ? [
           { name: 'Peito de Frango grelhado/desfiado (cozido)', grams: `${lunchProtG} g`, measureHint: '1 filé grande' },
-          { name: 'Carne bovina magra (patinho, coxão mole, músculo)', grams: `${roundTo5(lunchProtG * 0.95, 95)} g`, measureHint: '1 bife médio' },
+          { name: 'Carne bovina magra (patinho, coxão mole, músculo)', grams: `${roundTo5(lunchProtG * 0.95, 90)} g`, measureHint: '1 bife médio' },
           ...(!flags.noFish
             ? [
-                { name: 'Peixe magro (tilápia, merluza, pescada, linguado)', grams: `${roundTo5(lunchProtG * 1.15, 110)} g`, measureHint: '1 posta/filé grande' },
-                { name: 'Atum em água ou Sardinha drenada', grams: `${roundTo5(lunchProtG * 0.9, 85)} g`, measureHint: '1 lata drenada' }
+                { name: 'Peixe magro (tilápia, merluza, pescada, linguado)', grams: `${roundTo5(lunchProtG * 1.15, 105)} g`, measureHint: '1 posta/filé grande' },
+                { name: 'Atum em água ou Sardinha drenada', grams: `${roundTo5(lunchProtG * 0.9, 80)} g`, measureHint: '1 lata drenada' }
               ]
             : []),
           ...(!flags.noPork
-            ? [{ name: 'Lombo suíno ou Filé mignon suíno assado', grams: `${roundTo5(lunchProtG * 0.95, 95)} g`, measureHint: '2 medalhões' }]
+            ? [{ name: 'Lombo suíno ou Filé mignon suíno assado', grams: `${roundTo5(lunchProtG * 0.95, 90)} g`, measureHint: '2 medalhões' }]
             : [])
         ]
       : []),
     ...(!flags.noEggs
-      ? [{ name: 'Ovos inteiros (cozidos, pochê ou omelete)', grams: `${roundTo5(lunchProtG * 1.25, 135)} g`, measureHint: '3 ovos médios' }]
+      ? [{ name: 'Ovos inteiros (cozidos, pochê ou omelete)', grams: `${roundTo5(lunchProtG * 1.25, 130)} g`, measureHint: '3 ovos médios' }]
       : []),
-    { name: 'Tofu firme grelhado ou Proteína de Soja hidratada', grams: `${roundTo5(lunchProtG * 1.35, 140)} g`, measureHint: '5 col. sopa cheias' }
+    { name: 'Tofu firme grelhado ou Proteína de Soja hidratada', grams: `${roundTo5(lunchProtG * 1.35, 135)} g`, measureHint: '5 col. sopa cheias' }
   ];
 
   const lunchFatRows: SubstituteRow[] = [
@@ -383,7 +564,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       {
         label: 'Escolha 1 opção ou faça um mix de Carboidrato Classe 2',
         gramsLabel: `${lunchCarb2G} g`,
-        measureHint: 'ex.: 100g arroz + 80g feijão (ou batata/mandioca)'
+        measureHint: `ex.: ${roundTo5(lunchCarb2G * 0.56, 60)}g arroz + ${roundTo5(lunchCarb2G * 0.44, 50)}g feijão (ou batata/mandioca)`
       },
       {
         label: 'Escolha sua Fonte de Proteína Magra (peso pronto/grelhado)',
@@ -449,10 +630,6 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
   };
 
   // ========= 4. LANCHE DA TARDE (se 4, 5 ou 6 refeições) =========
-  const afFruitG = roundTo5(180 * carbScale, 130);
-  const afCarb3G = roundTo5(40 * carbScale, 25);
-  const afProtG = roundTo5(150 * protScale, 110);
-
   const afternoonProtRows: SubstituteRow[] = [
     ...(!flags.noLactose && !flags.noFridge
       ? [
@@ -461,11 +638,13 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
         ]
       : []),
     ...(!flags.noLactose
-      ? [{ name: 'Whey Protein (com água ou na fruta/aveia)', grams: `${roundTo5(25 * protScale, 20)} g`, measureHint: '1 scoop' }]
-      : [{ name: 'Proteína Vegetal em pó (ervilha/arroz)', grams: `${roundTo5(25 * protScale, 20)} g`, measureHint: '1 scoop' }]),
-    ...(!flags.noEggs ? [{ name: 'Ovos cozidos (ótimo para levar)', grams: '90 a 100 g', measureHint: '2 ovos médios' }] : []),
+      ? [{ name: 'Whey Protein (com água ou na fruta/aveia)', grams: `${afWheyG} g`, measureHint: '1 scoop' }]
+      : [{ name: 'Proteína Vegetal em pó (ervilha/arroz)', grams: `${afWheyG} g`, measureHint: '1 scoop' }]),
+    ...(!flags.noEggs
+      ? [{ name: 'Ovos cozidos (ótimo para levar)', grams: `${afEggsCount * 48} g`, measureHint: `${afEggsCount} ovos médios` }]
+      : []),
     ...(!flags.isVegetarian
-      ? [{ name: 'Frango desfiado ou Atum drenado (sanduíche)', grams: `${roundTo5(60 * protScale, 50)} g`, measureHint: '3 col. sopa' }]
+      ? [{ name: 'Frango desfiado ou Atum drenado (sanduíche)', grams: `${roundTo5(afProtG * 0.4, 45)} g`, measureHint: '3 col. sopa' }]
       : [])
   ];
 
@@ -493,7 +672,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       },
       {
         label: 'Adicione sua Fonte de Proteína Prática',
-        gramsLabel: flags.noFridge ? '25 a 60 g' : `${afProtG} g`,
+        gramsLabel: flags.noFridge || flags.noLactose ? `${afWheyG} g` : `${afProtG} g`,
         measureHint: flags.noFridge ? 'whey, ovos cozidos ou atum/castanhas' : 'iogurte, whey, queijo branco ou ovos'
       }
     ],
@@ -530,29 +709,24 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
     ]
   };
 
-  // ========= 5. JANTAR (LEVE, RICO EM FOLHAS, LEGUMES E PROTEÍNA) =========
-  const dinnerVeggiesG = roundTo5(220 * kcalScale, 180);
-  const dinnerCarb2G = roundTo5(135 * carbScale, 90);
-  const dinnerProtG = roundTo5(130 * protScale, 95);
-  const dinnerOilG = Math.max(5, Math.round(7 * fatScale));
-
+  // ========= 5. JANTAR =========
   const dinnerProtRows: SubstituteRow[] = [
     ...(!flags.isVegetarian
       ? [
           { name: 'Peito de Frango grelhado/desfiado', grams: `${dinnerProtG} g`, measureHint: '1 filé médio/grande' },
           ...(!flags.noFish
             ? [
-                { name: 'Tilápia, Merluza, Pescada ou Salmão assado', grams: `${roundTo5(dinnerProtG * 1.15, 105)} g`, measureHint: '1 filé grande' },
-                { name: 'Sardinha ou Atum em água (drenado)', grams: `${roundTo5(dinnerProtG * 0.9, 85)} g`, measureHint: '1 lata drenada' }
+                { name: 'Tilápia, Merluza, Pescada ou Salmão assado', grams: `${roundTo5(dinnerProtG * 1.15, 100)} g`, measureHint: '1 filé grande' },
+                { name: 'Sardinha ou Atum em água (drenado)', grams: `${roundTo5(dinnerProtG * 0.9, 80)} g`, measureHint: '1 lata drenada' }
               ]
             : []),
-          { name: 'Carne moída magra (patinho) ou Bife magro', grams: `${roundTo5(dinnerProtG * 0.95, 90)} g`, measureHint: '4 col. sopa cheias' }
+          { name: 'Carne moída magra (patinho) ou Bife magro', grams: `${roundTo5(dinnerProtG * 0.95, 85)} g`, measureHint: '4 col. sopa cheias' }
         ]
       : []),
     ...(!flags.noEggs
-      ? [{ name: 'Omelete de forno / mexido com legumes', grams: `${roundTo5(dinnerProtG * 1.25, 135)} g`, measureHint: '3 ovos médios' }]
+      ? [{ name: 'Omelete de forno / mexido com legumes', grams: `${roundTo5(dinnerProtG * 1.25, 130)} g`, measureHint: '3 ovos médios' }]
       : []),
-    { name: 'Tofu firme grelhado ou Hambúrguer de grão-de-bico/soja', grams: `${roundTo5(dinnerProtG * 1.35, 135)} g`, measureHint: '2 fatias grossas' }
+    { name: 'Tofu firme grelhado ou Hambúrguer de grão-de-bico/soja', grams: `${roundTo5(dinnerProtG * 1.35, 130)} g`, measureHint: '2 fatias grossas' }
   ];
 
   const dinnerSheet: RichMealSheet = {
@@ -581,7 +755,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       {
         label: 'Escolha sua Fonte de Proteína Magra (peso pronto)',
         gramsLabel: `${dinnerProtG} g`,
-        measureHint: 'frango, peixe, carne magra ou 3 ovos'
+        measureHint: 'frango, peixe, carne magra ou ovos'
       },
       {
         label: 'Fonte de Gordura Boa no tempero',
@@ -612,7 +786,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
         title: 'Fonte de Proteína do Jantar (Peso Pronto)',
         itemsText: flags.isVegetarian
           ? 'Ovos (omelete/cozidos), Tofu firme grelhado ou Proteína de soja refogada com legumes.'
-          : 'Frango grelhado/desfiado, Peixe assado (tilápia/merluza), Patinho moído, Atum/Sardinha ou Omelete de 3 ovos com legumes.'
+          : 'Frango grelhado/desfiado, Peixe assado (tilápia/merluza), Patinho moído, Atum/Sardinha ou Omelete de ovos com legumes.'
       }
     ],
     substituteTables: [
@@ -620,7 +794,7 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
         title: 'Substitutos Proteicos para o Jantar',
         rows: dinnerProtRows,
         notes: [
-          'Ideia prática de 10 minutos: refogue abobrinha + tomate + espinafre + frango desfiado ou 3 ovos batidos (omelete gigante de alto volume!).',
+          'Ideia prática de 10 minutos: refogue abobrinha + tomate + espinafre + frango desfiado ou ovos batidos (omelete gigante de alto volume!).',
           'Em dias frios, transforme os Legumes Classe 1 + Carboidrato (batata/mandioquinha) + Frango desfiado em uma sopa cremosa nutritiva.'
         ]
       }
@@ -638,12 +812,12 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
     formula: [
       {
         label: 'Escolha 1 Fruta Classe 1 leve (ex.: kiwi, morango, melão ou mamão)',
-        gramsLabel: `${roundTo5(120 * carbScale, 90)} g`,
+        gramsLabel: `${supperFruitG} g`,
         measureHint: '1 porção pequena'
       },
       {
         label: 'Acompanhamento leve de Proteína / Fibra',
-        gramsLabel: flags.noLactose ? '15 g' : '120 g',
+        gramsLabel: flags.noLactose ? `${supperSeedsG} g` : `${supperYogurtG} g`,
         measureHint: flags.noLactose ? '1 col. sopa de chia/linhaça ou proteína vegetal' : '1 pote pequeno de iogurte natural ou 1 col. chia'
       }
     ],
@@ -667,9 +841,9 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
       {
         title: 'Opções Rápidas para a Ceia',
         rows: [
-          ...(!flags.noLactose ? [{ name: 'Iogurte Natural Desnatado', grams: '120 g', measureHint: '1 pote pequeno' }] : []),
-          { name: 'Kiwi, Morango ou Mamão picado', grams: '120 g', measureHint: '1 taça pequena' },
-          { name: 'Semente de Chia ou Linhaça', grams: '15 g', measureHint: '1 col. sopa' }
+          ...(!flags.noLactose ? [{ name: 'Iogurte Natural Desnatado', grams: `${supperYogurtG} g`, measureHint: '1 pote pequeno' }] : []),
+          { name: 'Kiwi, Morango ou Mamão picado', grams: `${supperFruitG} g`, measureHint: '1 taça pequena' },
+          { name: 'Semente de Chia ou Linhaça', grams: `${supperSeedsG} g`, measureHint: '1 col. sopa' }
         ],
         notes: [
           'Se jantar tarde e já estiver satisfeito, pode pular a ceia tranquilamente.',
@@ -683,6 +857,210 @@ export function buildRichMealSheets(evaluation: AssessmentRecord): RichMealSheet
   if (mealCount === 5) return [breakfastSheet, morningSnackSheet, lunchSheet, afternoonSnackSheet, dinnerSheet];
   if (mealCount === 6) return [breakfastSheet, morningSnackSheet, lunchSheet, afternoonSnackSheet, dinnerSheet, supperSheet];
   return [breakfastSheet, lunchSheet, afternoonSnackSheet, dinnerSheet];
+}
+
+export function buildOnePageFridgeSummary(evaluation: AssessmentRecord): OnePageFridgeSummary | null {
+  const prescription = evaluation.engineResult.prescription;
+  if (!prescription) return null;
+
+  const totalWaterMl = prescription.waterTargetMl || 2400;
+  const p1 = Math.round(totalWaterMl * 0.15);
+  const p2 = Math.round(totalWaterMl * 0.3);
+  const p3 = Math.round(totalWaterMl * 0.35);
+  const p4 = Math.max(250, totalWaterMl - p1 - p2 - p3);
+
+  const waterPeriods = [
+    { label: 'Ao acordar', amount: `${p1} ml` },
+    { label: 'Manhã', amount: `${p2} ml` },
+    { label: 'Tarde', amount: `${p3} ml` },
+    { label: 'Início da noite', amount: `${p4} ml` }
+  ];
+
+  const footerNote =
+    'Em caso de dúvidas, substituições ou trocas de alimentos, consulte o seu Plano Completo EmagreSLIM.';
+
+  if (prescription.manualPlanText) {
+    return {
+      memberName: evaluation.memberName,
+      mealCount: evaluation.input.preferredMealCount || 4,
+      meals: [],
+      waterTotalMl: totalWaterMl,
+      waterTotalLiters: (totalWaterMl / 1000).toFixed(1),
+      waterTotalCups: Math.round(totalWaterMl / 250),
+      waterPeriods,
+      hasFluidRestriction: Boolean(evaluation.input.fluidRestriction),
+      footerNote,
+      manualLines: prescription.manualPlanText
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(Boolean)
+    };
+  }
+
+  const m = computeMealMetrics(evaluation);
+  const { flags } = m;
+
+  // Café da manhã (concreto + claras e gemas separadas)
+  const breakfastItems: FridgeMealItem[] = [
+    { amount: `${m.bfFruitG} g`, food: 'Morango', note: 'ou fruta leve' },
+    {
+      amount: `${m.bfCarb3G} g`,
+      food: flags.noGluten ? 'Tapioca hidratada' : 'Pão francês',
+      note: flags.noGluten ? 'ou aveia s/ glúten' : 'ou pão integral / aveia'
+    }
+  ];
+
+  if (!flags.noEggs) {
+    breakfastItems.push({
+      amount: `${m.eggSplit.whites} un.`,
+      food: m.eggSplit.whites === 1 ? 'Clara de ovo' : 'Claras de ovo',
+      note: `~${m.eggSplit.whites * 33} g`
+    });
+    breakfastItems.push({
+      amount: `${m.eggSplit.yolks} un.`,
+      food: m.eggSplit.yolks === 1 ? 'Gema de ovo' : 'Gemas de ovo',
+      note: `~${m.eggSplit.yolks * 16} g`
+    });
+  } else if (!flags.noLactose) {
+    breakfastItems.push({ amount: `${m.bfYogurtG} g`, food: 'Iogurte proteico ou natural' });
+    breakfastItems.push({
+      amount: flags.noNuts ? `${m.bfFlaxG} g` : `${m.bfNutsG} g`,
+      food: flags.noNuts ? 'Semente de chia / linhaça' : 'Castanhas sem sal'
+    });
+  } else {
+    breakfastItems.push({ amount: `${m.bfTofuG} g`, food: 'Tofu firme mexido' });
+    breakfastItems.push({
+      amount: flags.noNuts ? `${m.bfAvocadoG} g` : `${m.bfNutsG} g`,
+      food: flags.noNuts ? 'Abacate fresco' : 'Castanhas sem sal'
+    });
+  }
+
+  const breakfastCard: FridgeMealCard = {
+    id: 'breakfast',
+    title: 'Café da Manhã',
+    time: evaluation.input.shiftWorker ? 'Ao acordar' : evaluation.input.wakeTime || '07:00',
+    items: breakfastItems
+  };
+
+  // Lanche da manhã (se 5 ou 6)
+  const morningCard: FridgeMealCard = {
+    id: 'morning_snack',
+    title: 'Lanche da Manhã',
+    time: evaluation.input.shiftWorker ? '+3h após café' : '10:00',
+    items: [
+      { amount: `${m.msFruitG} g`, food: 'Mamão papaia ou maçã' },
+      flags.noFridge || flags.noLactose
+        ? {
+            amount: `${m.msWheyG} g`,
+            food: flags.noLactose ? 'Proteína vegetal em pó' : 'Whey Protein com água'
+          }
+        : { amount: `${m.msYogurtG} g`, food: 'Iogurte natural desnatado' }
+    ]
+  };
+
+  // Almoço (arroz + feijão divididos com soma exata em lunchCarb2G)
+  const riceG = roundTo5(m.lunchCarb2G * 0.56, 60);
+  const beansG = Math.max(45, m.lunchCarb2G - riceG);
+  const lunchCard: FridgeMealCard = {
+    id: 'lunch',
+    title: 'Almoço',
+    time: evaluation.input.shiftWorker ? '+4h após café' : '12:30',
+    items: [
+      { amount: 'Livre', food: 'Folhas verdes (alface, rúcula, agrião)' },
+      { amount: `${m.lunchVeggiesG} g`, food: 'Legumes variados (tomate, brócolis, abobrinha)' },
+      { amount: `${riceG} g`, food: 'Arroz cozido' },
+      { amount: `${beansG} g`, food: 'Feijão cozido' },
+      {
+        amount: `${m.lunchProtG} g`,
+        food: flags.isVegetarian ? 'Tofu firme grelhado' : 'Peito de frango grelhado',
+        note: 'peso pronto'
+      },
+      { amount: `${m.lunchOilG} g`, food: 'Azeite extravirgem', note: 'na salada' },
+      { amount: `${m.lunchFruitG} g`, food: 'Laranja ou abacaxi', note: 'sobremesa' }
+    ]
+  };
+
+  // Lanche da tarde (se 4, 5 ou 6)
+  const afternoonItems: FridgeMealItem[] = [
+    { amount: `${m.afFruitG} g`, food: 'Melão, mamão ou maçã' },
+    {
+      amount: `${m.afCarb3G} g`,
+      food: flags.noGluten ? 'Aveia sem glúten ou tapioca' : 'Aveia em flocos',
+      note: 'ou banana / pão'
+    },
+    flags.noFridge || flags.noLactose
+      ? {
+          amount: `${m.afWheyG} g`,
+          food: flags.noLactose ? 'Proteína vegetal em pó' : 'Whey Protein'
+        }
+      : { amount: `${m.afProtG} g`, food: 'Iogurte proteico ou natural' }
+  ];
+  if (!flags.noNuts && m.totalFat >= 50) {
+    afternoonItems.push({ amount: `${m.afNutsG} g`, food: 'Castanhas sem sal', note: 'opcional p/ saciedade' });
+  }
+
+  const afternoonCard: FridgeMealCard = {
+    id: 'afternoon_snack',
+    title: 'Lanche da Tarde',
+    time: evaluation.input.shiftWorker ? 'Meio do turno' : '16:30',
+    items: afternoonItems
+  };
+
+  // Jantar
+  const dinnerCard: FridgeMealCard = {
+    id: 'dinner',
+    title: 'Jantar',
+    time: evaluation.input.shiftWorker ? '2h antes de dormir' : '20:00',
+    items: [
+      { amount: 'Livre', food: 'Folhas verdes variadas' },
+      { amount: `${m.dinnerVeggiesG} g`, food: 'Legumes refogados ou assados' },
+      { amount: `${m.dinnerCarb2G} g`, food: 'Batata inglesa cozida / airfryer', note: 'ou arroz' },
+      {
+        amount: `${m.dinnerProtG} g`,
+        food: flags.isVegetarian
+          ? 'Tofu firme ou proteína de soja'
+          : flags.noFish
+            ? 'Peito de frango ou patinho moído'
+            : 'Filé de frango ou tilápia grelhada',
+        note: 'peso pronto'
+      },
+      { amount: `${m.dinnerOilG} g`, food: 'Azeite extravirgem', note: 'no tempero' }
+    ]
+  };
+
+  // Ceia (se 6)
+  const supperCard: FridgeMealCard = {
+    id: 'supper',
+    title: 'Ceia Leve',
+    time: evaluation.input.shiftWorker ? 'Fim do ciclo' : '22:00',
+    items: [
+      { amount: `${m.supperFruitG} g`, food: 'Kiwi ou morango' },
+      flags.noLactose
+        ? { amount: `${m.supperSeedsG} g`, food: 'Semente de chia ou linhaça' }
+        : { amount: `${m.supperYogurtG} g`, food: 'Iogurte natural desnatado' }
+    ]
+  };
+
+  const meals =
+    m.mealCount === 3
+      ? [breakfastCard, lunchCard, dinnerCard]
+      : m.mealCount === 5
+        ? [breakfastCard, morningCard, lunchCard, afternoonCard, dinnerCard]
+        : m.mealCount === 6
+          ? [breakfastCard, morningCard, lunchCard, afternoonCard, dinnerCard, supperCard]
+          : [breakfastCard, lunchCard, afternoonCard, dinnerCard];
+
+  return {
+    memberName: evaluation.memberName,
+    mealCount: m.mealCount,
+    meals,
+    waterTotalMl: totalWaterMl,
+    waterTotalLiters: (totalWaterMl / 1000).toFixed(1),
+    waterTotalCups: Math.round(totalWaterMl / 250),
+    waterPeriods,
+    hasFluidRestriction: Boolean(evaluation.input.fluidRestriction),
+    footerNote
+  };
 }
 
 export function buildCompleteSubstitutionCatalog(
