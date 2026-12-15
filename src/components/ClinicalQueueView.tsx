@@ -11,7 +11,8 @@ import {
   Save,
   Search,
   Send,
-  ShieldAlert
+  ShieldAlert,
+  Trash2
 } from 'lucide-react';
 import { computeFreeMappingAnalysis } from '../shared/clinicalEngine';
 import type { AssessmentRecord } from '../shared/types';
@@ -43,6 +44,7 @@ interface ClinicalQueueViewProps {
     assessmentId: string,
     payload: Record<string, unknown>
   ) => Promise<void>;
+  onDeleteAssessment?: (assessmentId: string) => Promise<void>;
 }
 
 const DEFAULT_MANUAL_PLAN = `• Café da Manhã (06:30): 1 Pão francês (50g · TACO Cód. 72) + 2 Ovos cozidos (90g · TACO Cód. 475) + Café sem açúcar.
@@ -58,10 +60,13 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   nowTick,
   onSendClarification,
   onApproveAndRelease,
-  onUpdatePatientInput
+  onUpdatePatientInput,
+  onDeleteAssessment
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'completed'>('all');
   const [detailTab, setDetailTab] = useState<'decision' | 'answers' | 'edit'>('decision');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [clarificationText, setClarificationText] = useState('');
   const [crn, setCrn] = useState('CRN-3 00000');
@@ -331,14 +336,56 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                 </p>
               </div>
 
-              {selectedAssessment.status !== 'completed' && selectedAssessment.status !== 'emergency_redirect' && (
-                <div className="text-right text-xs tabular-nums">
-                  <span className="block font-semibold text-amber-800">
-                    {getSlaCountdown(selectedAssessment.slaDueAt).text}
-                  </span>
-                  <span className="text-stone-500">Limite 24h corridas</span>
-                </div>
-              )}
+              <div className="flex flex-col items-end gap-2">
+                {selectedAssessment.status !== 'completed' && selectedAssessment.status !== 'emergency_redirect' && (
+                  <div className="text-right text-xs tabular-nums">
+                    <span className="block font-semibold text-amber-800">
+                      {getSlaCountdown(selectedAssessment.slaDueAt).text}
+                    </span>
+                    <span className="text-stone-500">Limite 24h corridas</span>
+                  </div>
+                )}
+
+                {onDeleteAssessment && (
+                  confirmDeleteId === selectedAssessment.id ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={async () => {
+                          setIsDeleting(true);
+                          try {
+                            await onDeleteAssessment(selectedAssessment.id);
+                            setConfirmDeleteId(null);
+                          } finally {
+                            setIsDeleting(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-semibold transition-colors disabled:opacity-50"
+                      >
+                        {isDeleting ? 'Excluindo...' : 'Confirmar exclusão'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2 py-1 rounded-md border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 text-[11px] font-medium"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(selectedAssessment.id)}
+                      className="px-2.5 py-1 rounded-md border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-medium flex items-center gap-1 transition-colors"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Excluir registro</span>
+                    </button>
+                  )
+                )}
+              </div>
             </div>
 
             {selectedAssessment.unusualDataFlags && selectedAssessment.unusualDataFlags.length > 0 && (

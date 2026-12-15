@@ -35,6 +35,8 @@ interface FreeAssessmentInteractiveProps {
   formData: AssessmentInput;
   setFormData: React.Dispatch<React.SetStateAction<AssessmentInput>>;
   onCompleteFreeMapping: () => Promise<void>;
+  onConfirmReturningProfile?: (profile: AssessmentInput) => Promise<void>;
+  onOpenClientPortal?: () => void;
   onBackToLanding: () => void;
   isSubmitting: boolean;
 }
@@ -148,6 +150,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
   formData,
   setFormData,
   onCompleteFreeMapping,
+  onConfirmReturningProfile,
+  onOpenClientPortal,
   onBackToLanding,
   isSubmitting
 }) => {
@@ -156,6 +160,28 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
 
   // Tudo começa em branco / sem pré-seleção para que o participante responda do zero
   const [journeyChoice, setJourneyChoice] = useState<'new_profile' | 'reassessment' | null>(null);
+  const [returningPhase, setReturningPhase] = useState<'lookup' | 'confirm' | null>(null);
+  const [lookupMode, setLookupMode] = useState<'email' | 'phone'>('email');
+  const [lookupQuery, setLookupQuery] = useState('');
+  const [lookupBusy, setLookupBusy] = useState(false);
+  const [lookupNotFound, setLookupNotFound] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [editingReturningData, setEditingReturningData] = useState(false);
+  const [foundProfile, setFoundProfile] = useState<{
+    memberName: string;
+    email: string;
+    whatsapp: string;
+    sex: 'feminino' | 'masculino';
+    age: number;
+    heightCm: number;
+    weightKg: number;
+    targetWeightKg: number;
+    primaryBarrier: string;
+    waterIntakeLiters: number;
+    exerciseMinutesPerWeek: number;
+    hasPaidPlan: boolean;
+  } | null>(null);
+
   const [nameStr, setNameStr] = useState('');
   const [birthDate, setBirthDate] = useState('');
   const [calculatedAge, setCalculatedAge] = useState<number | null>(null);
@@ -182,6 +208,69 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
   const [contactConfirmSending, setContactConfirmSending] = useState(false);
   const [contactConfirmDone, setContactConfirmDone] = useState(false);
   const [contactConfirmError, setContactConfirmError] = useState<string | null>(null);
+
+  const handleLookupReturningProfile = async () => {
+    const clean = lookupQuery.trim();
+    if (lookupMode === 'email' && (!clean || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean))) {
+      setLookupError('Digite um endereço de e-mail válido.');
+      return;
+    }
+    if (lookupMode === 'phone' && clean.replace(/\D/g, '').length < 10) {
+      setLookupError('Digite seu celular/WhatsApp com DDD (ex.: (11) 99999-9999).');
+      return;
+    }
+    setLookupBusy(true);
+    setLookupError(null);
+    setLookupNotFound(false);
+    try {
+      const res = await fetch('/api/free-mapping/lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: lookupMode, query: clean })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLookupError(data.error || 'Não foi possível consultar seu cadastro agora.');
+        return;
+      }
+      if (!data.found || !data.profile) {
+        setLookupNotFound(true);
+        return;
+      }
+      setFoundProfile(data.profile);
+      setEditingReturningData(false);
+      setReturningPhase('confirm');
+    } catch {
+      setLookupError('Erro de conexão ao consultar seu cadastro. Tente novamente.');
+    } finally {
+      setLookupBusy(false);
+    }
+  };
+
+  const handleProceedConfirmedReturningProfile = async () => {
+    if (!foundProfile) return;
+    const merged: AssessmentInput = {
+      ...formData,
+      journeyType: 'reassessment',
+      memberName: foundProfile.memberName.trim() || formData.memberName,
+      email: foundProfile.email.trim(),
+      whatsapp: foundProfile.whatsapp.trim(),
+      sex: foundProfile.sex,
+      age: Number(foundProfile.age) || 34,
+      heightCm: Number(foundProfile.heightCm) || 165,
+      weightKg: Number(foundProfile.weightKg) || 75,
+      targetWeightKg: Number(foundProfile.targetWeightKg) || 68,
+      freePrimaryBarrier: foundProfile.primaryBarrier || 'fome_noturna_tarde',
+      waterIntakeLiters: Number(foundProfile.waterIntakeLiters) || 1.5,
+      exerciseMinutesPerWeek: Number(foundProfile.exerciseMinutesPerWeek) || 90
+    };
+    setFormData(merged);
+    if (onConfirmReturningProfile) {
+      await onConfirmReturningProfile(merged);
+    } else {
+      await onCompleteFreeMapping();
+    }
+  };
 
   const trackedStepsRef = useRef<Set<number>>(new Set());
 
@@ -467,7 +556,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
       {/* Card central focado — 1 pergunta por etapa, zero pré-seleção */}
       <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 shadow-xs space-y-6">
         {/* ETAPA 1 — 7% */}
-        {step === 1 && (
+        {step === 1 && returningPhase === null && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Antes de começar</span>
@@ -475,7 +564,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                 É sua primeira vez no EmagreSLIM?
               </h2>
               <p className="text-sm text-stone-600">
-                Queremos criar um novo Perfil Nutricional ou continuar sua jornada.
+                Queremos criar um novo Perfil Nutricional ou recuperar o que você já respondeu.
               </p>
             </div>
 
@@ -525,11 +614,382 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Escolha uma das opções acima para continuar.');
                     return;
                   }
+                  if (journeyChoice === 'reassessment') {
+                    setLookupError(null);
+                    setLookupNotFound(false);
+                    setReturningPhase('lookup');
+                    return;
+                  }
                   goToStep(2);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
                 Continuar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* RECUPERAÇÃO DE PERFIL EXISTENTE — BUSCA POR E-MAIL OU CELULAR */}
+        {step === 1 && returningPhase === 'lookup' && (
+          <div className="space-y-5">
+            <div className="space-y-1.5">
+              <span className="text-xs font-semibold text-[#03422A]">Recuperar cadastro</span>
+              <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                Informe seu e-mail para localizar sua avaliação
+              </h2>
+              <p className="text-sm text-stone-600">
+                Assim você não precisa responder tudo de novo. Não lembra o e-mail que usou? Busque pelo número de celular.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-1 bg-stone-100 rounded-xl border border-stone-200 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setLookupMode('email');
+                  setLookupQuery('');
+                  setLookupError(null);
+                  setLookupNotFound(false);
+                }}
+                className={`py-2 px-3 rounded-lg font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  lookupMode === 'email'
+                    ? 'bg-white text-[#03422A] shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>Buscar por e-mail</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLookupMode('phone');
+                  setLookupQuery('');
+                  setLookupError(null);
+                  setLookupNotFound(false);
+                }}
+                className={`py-2 px-3 rounded-lg font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  lookupMode === 'phone'
+                    ? 'bg-white text-[#03422A] shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Buscar por celular</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-stone-700">
+                {lookupMode === 'email'
+                  ? 'E-mail usado na sua avaliação anterior'
+                  : 'Número de celular (WhatsApp com DDD)'}
+              </label>
+              <input
+                type={lookupMode === 'email' ? 'email' : 'tel'}
+                value={lookupQuery}
+                onChange={e => {
+                  const val =
+                    lookupMode === 'phone' ? formatWhatsappMask(e.target.value) : e.target.value;
+                  setLookupQuery(val);
+                  setLookupError(null);
+                  setLookupNotFound(false);
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleLookupReturningProfile();
+                  }
+                }}
+                placeholder={
+                  lookupMode === 'email' ? 'exemplo@email.com' : '(11) 99999-9999'
+                }
+                className="w-full px-4 py-3 rounded-xl border border-stone-300 text-sm text-stone-900 focus:outline-none focus:border-[#03422A]"
+              />
+            </div>
+
+            {lookupError && (
+              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{lookupError}</span>
+              </p>
+            )}
+
+            {lookupNotFound && (
+              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5 text-xs text-amber-950">
+                <p className="font-semibold">
+                  Não encontramos nenhuma avaliação com esse{' '}
+                  {lookupMode === 'email' ? 'e-mail' : 'número de celular'}.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLookupMode(lookupMode === 'email' ? 'phone' : 'email');
+                      setLookupQuery('');
+                      setLookupNotFound(false);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100/60"
+                  >
+                    {lookupMode === 'email'
+                      ? 'Tentar pelo número de celular'
+                      : 'Tentar pelo e-mail'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setJourneyChoice('new_profile');
+                      setFormData(prev => ({ ...prev, journeyType: 'new_profile' }));
+                      setReturningPhase(null);
+                      goToStep(2);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#03422A] text-white font-semibold hover:bg-[#02311F]"
+                  >
+                    Fazer nova avaliação do zero
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  setReturningPhase(null);
+                  setLookupError(null);
+                  setLookupNotFound(false);
+                }}
+                className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+              >
+                Voltar
+              </button>
+              <button
+                type="button"
+                disabled={lookupBusy}
+                onClick={() => void handleLookupReturningProfile()}
+                className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+              >
+                <span>{lookupBusy ? 'Buscando cadastro...' : 'Localizar minha avaliação'}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* CONFIRMAÇÃO DAS RESPOSTAS SALVAS -> DIRETO PARA O PDF GRÁTIS */}
+        {step === 1 && returningPhase === 'confirm' && foundProfile && (
+          <div className="space-y-5">
+            <div className="space-y-1.5">
+              <span className="text-xs font-semibold text-[#03422A] flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Cadastro localizado!</span>
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                Confirme suas respostas abaixo
+              </h2>
+              <p className="text-sm text-stone-600">
+                Se estiver tudo certo, clique em confirmar para ir direto ao seu resultado e PDF gratuito — sem duplicar seu cadastro.
+              </p>
+            </div>
+
+            {!editingReturningData ? (
+              <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-3 text-xs text-stone-700">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 tabular-nums">
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">Nome</span>
+                    <strong className="text-sm text-stone-900">{foundProfile.memberName}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">E-mail</span>
+                    <strong className="text-stone-900">{foundProfile.email}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">WhatsApp</span>
+                    <strong className="text-stone-900">
+                      {foundProfile.whatsapp || 'Não informado'}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">Sexo e idade</span>
+                    <strong className="text-stone-900">
+                      {foundProfile.sex === 'masculino' ? 'Masculino' : 'Feminino'} ·{' '}
+                      {foundProfile.age} anos
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">Altura</span>
+                    <strong className="text-stone-900">{foundProfile.heightCm} cm</strong>
+                  </div>
+                  <div>
+                    <span className="text-[11px] text-stone-500 block">Peso atual → Meta</span>
+                    <strong className="text-[#03422A]">
+                      {foundProfile.weightKg} kg → {foundProfile.targetWeightKg} kg
+                    </strong>
+                  </div>
+                </div>
+                <div className="pt-2.5 border-t border-stone-200">
+                  <span className="text-[11px] text-stone-500 block">Principal dificuldade</span>
+                  <strong className="text-stone-900">
+                    {BARRIER_EXPLANATIONS[foundProfile.primaryBarrier]?.title ||
+                      foundProfile.primaryBarrier ||
+                      'Organização e constância alimentar'}
+                  </strong>
+                </div>
+
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setEditingReturningData(true)}
+                    className="text-xs font-semibold text-[#03422A] hover:underline"
+                  >
+                    Preciso atualizar algum dado (peso, meta ou altura)
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Nome</label>
+                    <input
+                      type="text"
+                      value={foundProfile.memberName}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev ? { ...prev, memberName: e.target.value } : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">WhatsApp</label>
+                    <input
+                      type="tel"
+                      value={foundProfile.whatsapp}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev ? { ...prev, whatsapp: formatWhatsappMask(e.target.value) } : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Idade</label>
+                    <input
+                      type="number"
+                      min={18}
+                      max={100}
+                      value={foundProfile.age}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev ? { ...prev, age: Number(e.target.value) || prev.age } : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Altura (cm)</label>
+                    <input
+                      type="number"
+                      min={120}
+                      max={230}
+                      value={foundProfile.heightCm}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev
+                            ? { ...prev, heightCm: Number(e.target.value) || prev.heightCm }
+                            : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Peso atual (kg)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={foundProfile.weightKg}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev
+                            ? { ...prev, weightKg: Number(e.target.value) || prev.weightKg }
+                            : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-stone-700 mb-1">Meta de peso (kg)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={foundProfile.targetWeightKg}
+                      onChange={e =>
+                        setFoundProfile(prev =>
+                          prev
+                            ? {
+                                ...prev,
+                                targetWeightKg: Number(e.target.value) || prev.targetWeightKg
+                              }
+                            : prev
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingReturningData(false)}
+                  className="text-xs font-semibold text-[#03422A] hover:underline"
+                >
+                  Concluir edição e revisar resumo
+                </button>
+              </div>
+            )}
+
+            {foundProfile.hasPaidPlan && onOpenClientPortal && (
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs text-[#03422A]">
+                <span>
+                  Você já possui um plano pago no EmagreSLIM! Para baixar seus PDFs pagos ou fazer uma Reavaliação, acesse a Área do Cliente.
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenClientPortal}
+                  className="px-3 py-1.5 rounded-lg bg-[#03422A] text-white font-semibold hover:bg-[#02311F] whitespace-nowrap"
+                >
+                  Ir para Área do Cliente
+                </button>
+              </div>
+            )}
+
+            <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setReturningPhase('lookup')}
+                className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+              >
+                Buscar outro cadastro
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => void handleProceedConfirmedReturningProfile()}
+                className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  {isSubmitting
+                    ? 'Abrindo seu resultado...'
+                    : 'Tudo certo! Ir para meu PDF grátis'}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>

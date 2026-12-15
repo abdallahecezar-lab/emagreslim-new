@@ -30,6 +30,7 @@ export type JourneyStep =
   | 'home_landing'
   | 'free_mapping'
   | 'free_result'
+  | 'reassessment_offer'
   | 'checkout_auth'
   | 'paid_6_blocks'
   | 'paid_deliverables';
@@ -53,6 +54,7 @@ interface MemberJourneyViewProps {
   currentEvaluation: AssessmentRecord | null;
   onLoadPreset: (presetKey: string) => void;
   onCompleteFreeMapping: () => Promise<void>;
+  onConfirmReturningProfile?: (profile: AssessmentInput) => Promise<void>;
   onApproveCheckout: (includeChaFit21D: boolean, couponCode?: string) => Promise<void>;
   onAdminManualGrant?: (options: {
     includeChaFit21D: boolean;
@@ -71,6 +73,7 @@ interface MemberJourneyViewProps {
   isSubmitting: boolean;
   freeQuizSessionKey?: number;
   onNewFreeQuizSession?: () => void;
+  onBackToClientPortal?: () => void;
   isAdminAuthenticated?: boolean;
 }
 
@@ -93,6 +96,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
   currentEvaluation,
   onLoadPreset,
   onCompleteFreeMapping,
+  onConfirmReturningProfile,
   onApproveCheckout,
   onAdminManualGrant,
   onPurchaseChaFitUpsell,
@@ -107,6 +111,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
   isSubmitting,
   freeQuizSessionKey = 1,
   onNewFreeQuizSession,
+  onBackToClientPortal,
   isAdminAuthenticated = false
 }) => {
   const [activeDeliverableTab, setActiveDeliverableTab] = useState<'report_pan' | 'meal_plan' | 'substitutions'>('meal_plan');
@@ -115,6 +120,43 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
   const [checkinHunger, setCheckinHunger] = useState(4);
   const [checkinNote, setCheckinNote] = useState('');
   const [showSimulatorBar, setShowSimulatorBar] = useState(false);
+  const [reassessCouponInput, setReassessCouponInput] = useState('');
+  const [reassessAppliedCoupon, setReassessAppliedCoupon] = useState<{
+    code: string;
+    finalTotalBrl: number;
+    discountAmountBrl: number;
+  } | null>(null);
+  const [reassessCouponError, setReassessCouponError] = useState<string | null>(null);
+  const [reassessValidatingCoupon, setReassessValidatingCoupon] = useState(false);
+
+  const handleApplyReassessCoupon = async () => {
+    const code = reassessCouponInput.trim().toUpperCase();
+    if (!code) return;
+    setReassessValidatingCoupon(true);
+    setReassessCouponError(null);
+    try {
+      const res = await fetch('/api/coupons/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, includeChaFit21D: false })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.valid) {
+        setReassessAppliedCoupon(null);
+        setReassessCouponError(data.reason || data.error || 'Cupom inválido ou expirado.');
+        return;
+      }
+      setReassessAppliedCoupon({
+        code,
+        finalTotalBrl: Number(data.finalTotalBrl ?? 67.9),
+        discountAmountBrl: Number(data.discountAmountBrl ?? 0)
+      });
+    } catch {
+      setReassessCouponError('Não foi possível validar o cupom agora.');
+    } finally {
+      setReassessValidatingCoupon(false);
+    }
+  };
 
   const handleStartFreeAssessment = (preselectedBarrier?: string) => {
     onNewFreeQuizSession?.();
@@ -149,11 +191,15 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
                 ? 'Avaliação Gratuita'
                 : journeyStep === 'free_result'
                   ? 'Leitura Inicial e Próximo Passo'
-                  : journeyStep === 'checkout_auth'
-                    ? 'Confirmação de E-mail'
-                    : journeyStep === 'paid_6_blocks'
-                      ? 'Avaliação Completa'
-                      : 'Entregáveis Oficiais'}
+                  : journeyStep === 'reassessment_offer'
+                    ? 'Reavaliação Nutricional'
+                    : journeyStep === 'checkout_auth'
+                      ? 'Confirmação de E-mail'
+                      : journeyStep === 'paid_6_blocks'
+                        ? formData.journeyType === 'reassessment'
+                          ? 'Questionário de Reavaliação'
+                          : 'Avaliação Completa'
+                        : 'Entregáveis Oficiais'}
             </strong>
           </span>
         </div>
@@ -173,6 +219,8 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
           formData={formData}
           setFormData={setFormData}
           onCompleteFreeMapping={onCompleteFreeMapping}
+          onConfirmReturningProfile={onConfirmReturningProfile}
+          onOpenClientPortal={onBackToClientPortal}
           onBackToLanding={() => setJourneyStep('home_landing')}
           isSubmitting={isSubmitting}
         />
@@ -188,6 +236,174 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
           onTrackGtm={onTrackGtm}
           isSubmitting={isSubmitting}
         />
+      )}
+
+      {/* ETAPA 03B: PÁGINA EXCLUSIVA DE REAVALIAÇÃO ANTES DO PAGAMENTO */}
+      {journeyStep === 'reassessment_offer' && (
+        <section className="max-w-3xl mx-auto space-y-6">
+          <div className="bg-white border border-stone-200 rounded-2xl overflow-hidden shadow-sm">
+            {/* Cabeçalho editorial */}
+            <div className="bg-[#03422A] text-white px-6 sm:px-8 py-7 space-y-2.5 border-b-4 border-[#73AF04]">
+              <p className="text-xs font-semibold uppercase tracking-wider text-emerald-200">
+                Reavaliação Nutricional EmagreSLIM · Novo Ciclo
+              </p>
+              <h1 className="text-2xl sm:text-3xl font-serif font-semibold leading-tight">
+                A reavaliação é essencial para fazer os ajustes necessários na sua dieta
+              </h1>
+              <p className="text-sm text-emerald-50/90 leading-relaxed max-w-2xl">
+                Conforme o seu peso muda e sua rotina evolui, o gasto calórico, a necessidade de proteínas e os horários de fome também mudam. Reavaliar garante que você continue evoluindo sem estagnar.
+              </p>
+            </div>
+
+            <div className="p-6 sm:p-8 space-y-6">
+              {/* Resumo do cadastro vinculado */}
+              <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 flex flex-wrap items-center justify-between gap-3 text-xs text-stone-700">
+                <div className="space-y-0.5">
+                  <span className="text-[11px] text-stone-500 block">Conta vinculada para a reavaliação</span>
+                  <p className="font-semibold text-stone-900 text-sm">
+                    {formData.memberName || 'Membro EmagreSLIM'}{' '}
+                    <span className="font-normal text-stone-600">({formData.email})</span>
+                  </p>
+                </div>
+                {formData.reassessmentFeedback?.previousWeightKg ? (
+                  <div className="text-left sm:text-right tabular-nums">
+                    <span className="text-[11px] text-stone-500 block">Referência anterior</span>
+                    <p className="font-semibold text-[#03422A]">
+                      {formData.reassessmentFeedback.previousWeightKg} kg → Meta {formData.targetWeightKg} kg
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* O que acontece após confirmar */}
+              <div className="space-y-3">
+                <h2 className="text-base font-serif font-semibold text-stone-900">
+                  O que está incluso na sua Reavaliação Completa
+                </h2>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#03422A]" />
+                    <p className="font-semibold text-stone-900">Questionário de Evolução</p>
+                    <p className="text-stone-600 leading-relaxed">
+                      Atualize peso atual, adesão, saciedade, rotina de treinos e quais refeições foram mais fáceis ou difíceis.
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#03422A]" />
+                    <p className="font-semibold text-stone-900">Recálculo Completo TACO</p>
+                    <p className="text-stone-600 leading-relaxed">
+                      Novas calorias, proteínas, carboidratos, gorduras, hidratação e substituições ajustadas ao seu momento atual.
+                    </p>
+                  </div>
+                  <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#03422A]" />
+                    <p className="font-semibold text-stone-900">Plano Completo + 1 Folha</p>
+                    <p className="text-stone-600 leading-relaxed">
+                      Receba seu novo Plano Completo (PDF) e a nova Dieta Resumida de 1 Folha salva automaticamente em /cliente.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Bloco de preço + cupom + CTA */}
+              <div className="p-5 sm:p-6 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-[#03422A]">
+                      Valor único da Reavaliação
+                    </span>
+                    <p className="text-xs text-stone-600">
+                      Sem mensalidade ou cobrança recorrente. Assim que o pagamento for confirmado, você entra direto no questionário de reavaliação.
+                    </p>
+                  </div>
+                  <div className="sm:text-right shrink-0 tabular-nums">
+                    {reassessAppliedCoupon && reassessAppliedCoupon.discountAmountBrl > 0 && (
+                      <span className="text-xs text-stone-500 line-through block">R$ 67,90</span>
+                    )}
+                    <p className="text-3xl font-serif font-semibold text-[#03422A]">
+                      {(reassessAppliedCoupon ? reassessAppliedCoupon.finalTotalBrl : 67.9).toLocaleString(
+                        'pt-BR',
+                        { style: 'currency', currency: 'BRL' }
+                      )}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Cupom opcional */}
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={reassessCouponInput}
+                    onChange={e => {
+                      setReassessCouponInput(e.target.value.toUpperCase());
+                      setReassessCouponError(null);
+                    }}
+                    placeholder="Possui cupom de desconto? Digite aqui (opcional)"
+                    className="flex-1 px-3.5 py-2 rounded-lg border border-stone-300 bg-white text-xs uppercase"
+                  />
+                  <button
+                    type="button"
+                    disabled={reassessValidatingCoupon || !reassessCouponInput.trim()}
+                    onClick={() => void handleApplyReassessCoupon()}
+                    className="px-4 py-2 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {reassessValidatingCoupon ? 'Validando...' : 'Aplicar cupom'}
+                  </button>
+                </div>
+
+                {reassessCouponError && (
+                  <p className="text-xs text-rose-700 font-medium">{reassessCouponError}</p>
+                )}
+                {reassessAppliedCoupon && (
+                  <p className="text-xs text-[#03422A] font-medium">
+                    Cupom <strong>{reassessAppliedCoupon.code}</strong> aplicado! Desconto de{' '}
+                    {reassessAppliedCoupon.discountAmountBrl.toLocaleString('pt-BR', {
+                      style: 'currency',
+                      currency: 'BRL'
+                    })}
+                    .
+                  </p>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() =>
+                      void onApproveCheckout(false, reassessAppliedCoupon?.code || undefined)
+                    }
+                    className="flex-1 px-6 py-3.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors shadow-sm"
+                  >
+                    <Lock className="w-4 h-4" />
+                    <span>
+                      {isSubmitting
+                        ? 'Abrindo pagamento seguro...'
+                        : `Ir para o pagamento (${(reassessAppliedCoupon
+                            ? reassessAppliedCoupon.finalTotalBrl
+                            : 67.9
+                          ).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })})`}
+                    </span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+
+                  {onBackToClientPortal && (
+                    <button
+                      type="button"
+                      onClick={onBackToClientPortal}
+                      className="px-4 py-3.5 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold whitespace-nowrap"
+                    >
+                      Voltar à Área do Cliente
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-stone-500 text-center">
+                  Pagamento processado em ambiente seguro pelo Mercado Pago (PIX ou cartão). Garantia de 7 dias conforme CDC.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* ETAPA 04: CHECKOUT & CONFIRMAÇÃO DE TITULARIDADE DE E-MAIL */}

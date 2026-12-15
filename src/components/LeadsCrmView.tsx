@@ -16,9 +16,10 @@ import {
   UserPlus,
   Users
 } from 'lucide-react';
-import { BARRIER_EXPLANATIONS } from '../shared/catalog';
-import type { AssessmentRecord, LeadRecord, LeadStage } from '../shared/types';
-import { exportAssessmentAnswersPdf } from '../utils/pdfExport';
+import { BARRIER_EXPLANATIONS, PRESET_SCENARIOS } from '../shared/catalog';
+import { computeFreeMappingAnalysis } from '../shared/clinicalEngine';
+import type { AssessmentInput, AssessmentRecord, LeadRecord, LeadStage } from '../shared/types';
+import { exportAssessmentAnswersPdf, exportFreeMappingPdf } from '../utils/pdfExport';
 
 export interface ManualClientGrantPayload {
   memberName: string;
@@ -36,6 +37,7 @@ export interface ManualClientGrantPayload {
 interface LeadsCrmViewProps {
   leads: LeadRecord[];
   assessments?: AssessmentRecord[];
+  adminToken?: string;
   onOpenAssessment?: (assessmentId: string) => void;
   onCreateManualClient?: (payload: ManualClientGrantPayload) => Promise<void>;
   onGrantLeadAccess?: (lead: LeadRecord, isCourtesy: boolean) => Promise<void>;
@@ -66,15 +68,42 @@ function sanitizeCsvCell(value: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-function buildWhatsappHref(phone: string, memberName: string): string | null {
+function normalizeWhatsappDigits(phone: string): string | null {
   const digits = phone.replace(/\D/g, '');
   if (digits.length < 10) return null;
-  const full = digits.startsWith('55') ? digits : `55${digits}`;
+  return digits.startsWith('55') ? digits : `55${digits}`;
+}
+
+function buildLeadFollowupMessage(memberName: string, paymentUrl: string): string {
   const firstName = memberName.trim().split(/\s+/)[0] || 'tudo bem';
-  const text = encodeURIComponent(
-    `Olá, ${firstName}! Aqui é da equipe EmagreSLIM. Vi que você fez sua avaliação no nosso site — como posso te ajudar a dar o próximo passo?`
-  );
-  return `https://wa.me/${full}?text=${text}`;
+  return `Olá ${firstName}, vi que fez a nossa avaliação grátis do EmagreSLIM e já sabe a estrutura da dieta para alcançar seu objetivo. Que tal dar o próximo passo rumo a uma vida mais saudável com o EmagreSLIM? Acesse agora a nossa plataforma e adquira um plano alimentar específico para você: ${paymentUrl}`;
+}
+
+function buildWhatsappUrlFromMessage(phone: string, message: string): string | null {
+  const full = normalizeWhatsappDigits(phone);
+  if (!full) return null;
+  return `https://wa.me/${full}?text=${encodeURIComponent(message)}`;
+}
+
+function buildLeadFreeInput(lead: LeadRecord): AssessmentInput {
+  return {
+    ...PRESET_SCENARIOS.preset_a_eligible.data,
+    journeyType: 'new_profile',
+    memberName: lead.memberName || 'Participante EmagreSLIM',
+    email: lead.email || '',
+    whatsapp: lead.whatsapp || '',
+    sex: lead.sex === 'masculino' ? 'masculino' : 'feminino',
+    age: lead.age > 0 ? lead.age : 34,
+    weightKg: lead.weightKg > 0 ? lead.weightKg : 78,
+    heightCm: lead.heightCm > 0 ? lead.heightCm : 165,
+    targetWeightKg: lead.targetWeightKg > 0 ? lead.targetWeightKg : 68,
+    freePrimaryBarrier: lead.primaryBarrier || '',
+    healthConditions: ['nenhuma'],
+    pregnantOrBreastfeeding: false,
+    bariatricHistory: false,
+    fluidRestriction: false,
+    emergencySymptoms: false
+  };
 }
 
 function formatDateTimePt(iso: string): string {
@@ -96,6 +125,7 @@ function formatDateTimePt(iso: string): string {
 export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   leads,
   assessments = [],
+  adminToken,
   onOpenAssessment,
   onCreateManualClient,
   onGrantLeadAccess
@@ -104,6 +134,19 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [stageFilter, setStageFilter] = useState<'all' | LeadStage>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
+  const [waBusyLeadId, setWaBusyLeadId] = useState<string | null>(null);
+  const [waErrorByLead, setWaErrorByLead] = useState<Record<string, string>>({});
+  const [waReadyByLead, setWaReadyByLead] = useState<
+    Record<
+      string,
+      {
+        orderId: string;
+        paymentUrl: string;
+        message: string;
+        waUrl: string | null;
+      }
+    >
+  >({});
   const [showManualForm, setShowManualForm] = useState(false);
   const [manualBusy, setManualBusy] = useState(false);
   const [manualName, setManualName] = useState('');
@@ -115,6 +158,93 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   const [manualEnableAffiliate, setManualEnableAffiliate] = useState(true);
   const [manualCommissionPct, setManualCommissionPct] = useState('50');
   const [manualNote, setManualNote] = useState('');
+
+  const handleDownloadLeadFreePdf = (lead: LeadRecord) => {
+    const input = buildLeadFreeInput(lead);
+    const analysis = computeFreeMappingAnalysis(input);
+    const barrierInfo = BARRIER_EXPLANATIONS[lead.primaryBarrier];
+    exportFreeMappingPdf(
+      input,
+      analysis,
+      barrierInfo?.title || lead.primaryBarrier || 'Barreira nutricional principal',
+      barrierInfo?.text ||
+        'Estratégia estruturada pelo método EmagreSLIM para combinar saciedade, rotina real e déficit sustentável sem dietas extremas.'
+    );
+  };
+
+  const handleTriggerWhatsappWithPaymentLink = async (lead: LeadRecord) => {
+    setWaBusyLeadId(lead.id);
+    setWaErrorByLead(prev => {
+      const next = { ...prev };
+      delete next[lead.id];
+      return next;
+    });
+    try {
+      // 1. Baixa automaticamente o PDF da avaliação gratuita para facilitar o anexo no WhatsApp
+      handleDownloadLeadFreePdf(lead);
+
+      // 2. Gera link de pagamento real vinculado ao cadastro do lead (continua direto para a avaliação pós-pagamento)
+      let paymentUrl = `${window.location.origin}/`;
+      let orderId = lead.orderId || '';
+
+      if (adminToken) {
+        const res = await fetch(`/api/admin/leads/${encodeURIComponent(lead.id)}/payment-link`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({
+            email: lead.email,
+            memberName: lead.memberName,
+            whatsapp: lead.whatsapp,
+            sex: lead.sex,
+            age: lead.age,
+            weightKg: lead.weightKg,
+            heightCm: lead.heightCm,
+            targetWeightKg: lead.targetWeightKg,
+            primaryBarrier: lead.primaryBarrier
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.paymentUrl) {
+          setWaErrorByLead(prev => ({
+            ...prev,
+            [lead.id]: data.error || 'Não foi possível gerar o link de pagamento vinculado.'
+          }));
+          return;
+        }
+        paymentUrl = String(data.paymentUrl);
+        orderId = String(data.orderId || orderId);
+      }
+
+      const message = buildLeadFollowupMessage(lead.memberName, paymentUrl);
+      const waUrl = buildWhatsappUrlFromMessage(lead.whatsapp, message);
+
+      setWaReadyByLead(prev => ({
+        ...prev,
+        [lead.id]: { orderId, paymentUrl, message, waUrl }
+      }));
+
+      // Abre o WhatsApp em nova aba via âncora (evita window.open e mantém botão manual abaixo caso o navegador bloqueie)
+      if (waUrl) {
+        const anchor = document.createElement('a');
+        anchor.href = waUrl;
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+      }
+    } catch {
+      setWaErrorByLead(prev => ({
+        ...prev,
+        [lead.id]: 'Erro de conexão ao gerar link de pagamento vinculado.'
+      }));
+    } finally {
+      setWaBusyLeadId(null);
+    }
+  };
 
   const handleSubmitManualClient = async (startQuestionnaireNow: boolean) => {
     if (!onCreateManualClient) return;
@@ -492,7 +622,9 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               <tbody className="divide-y divide-stone-200/80">
                 {filteredLeads.map(lead => {
                   const stageMeta = STAGE_LABELS[lead.stage] || STAGE_LABELS.lead_gratuito;
-                  const waHref = buildWhatsappHref(lead.whatsapp, lead.memberName);
+                  const hasValidWa = Boolean(normalizeWhatsappDigits(lead.whatsapp));
+                  const waReady = waReadyByLead[lead.id];
+                  const waError = waErrorByLead[lead.id];
                   const barrierInfo = BARRIER_EXPLANATIONS[lead.primaryBarrier];
                   const barrierTitle = barrierInfo?.title || lead.primaryBarrier || '—';
                   const matchedAsm = assessmentByEmail.get(lead.email.trim().toLowerCase());
@@ -546,6 +678,32 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
 
                         <td className="py-3 px-3 text-right">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleDownloadLeadFreePdf(lead)}
+                              title="Baixar o PDF da avaliação gratuita desta pessoa"
+                              className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Aval. Grátis (PDF)</span>
+                            </button>
+
+                            {hasValidWa && (
+                              <button
+                                type="button"
+                                disabled={waBusyLeadId === lead.id}
+                                onClick={() => void handleTriggerWhatsappWithPaymentLink(lead)}
+                                title="Baixa a avaliação grátis, gera o link de pagamento vinculado a este cliente e abre o WhatsApp com a mensagem pronta"
+                                className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                                <span>
+                                  {waBusyLeadId === lead.id ? 'Gerando link...' : 'WhatsApp + Link'}
+                                </span>
+                                <ExternalLink className="w-3 h-3" />
+                              </button>
+                            )}
+
                             {onGrantLeadAccess && (
                               <button
                                 type="button"
@@ -595,30 +753,103 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                 </>
                               )}
                             </button>
-
-                            {waHref && (
-                              <a
-                                href={waHref}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                              >
-                                <span>WhatsApp</span>
-                                <ExternalLink className="w-3 h-3" />
-                              </a>
-                            )}
                           </div>
                         </td>
                       </tr>
+
+                      {(waReady || waError) && (
+                        <tr className="bg-emerald-50/70">
+                          <td colSpan={5} className="px-4 py-3">
+                            {waError ? (
+                              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                <span>{waError}</span>
+                              </p>
+                            ) : waReady ? (
+                              <div className="space-y-2 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="font-semibold text-[#03422A]">
+                                    Link vinculado pronto ({waReady.orderId}) · PDF da Avaliação Grátis baixado para anexar no WhatsApp
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {waReady.waUrl && (
+                                      <a
+                                        href={waReady.waUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="px-3 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <MessageCircle className="w-3.5 h-3.5" />
+                                        <span>Abrir no WhatsApp</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyEmail(`${lead.id}_msg`, waReady.message)}
+                                      className="px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      {copiedId === `${lead.id}_msg` ? (
+                                        <>
+                                          <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                          <span>Mensagem copiada</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3.5 h-3.5" />
+                                          <span>Copiar mensagem</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyEmail(`${lead.id}_link`, waReady.paymentUrl)}
+                                      className="px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      {copiedId === `${lead.id}_link` ? (
+                                        <>
+                                          <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                          <span>Link copiado</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3.5 h-3.5" />
+                                          <span>Copiar link de pagamento</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                                <p className="p-2.5 rounded-lg bg-white border border-emerald-200 text-stone-700 leading-relaxed break-all">
+                                  {waReady.message}
+                                </p>
+                                <p className="text-[11px] text-stone-500">
+                                  Dica: o PDF da avaliação gratuita já foi baixado no seu dispositivo — basta arrastar ou anexar na conversa do WhatsApp junto com a mensagem. Quando o cliente pagar pelo link acima, ele cairá automaticamente na continuação da avaliação completa.
+                                </p>
+                              </div>
+                            ) : null}
+                          </td>
+                        </tr>
+                      )}
 
                       {isExpanded && (
                         <tr className="bg-[#F9F8F4]">
                           <td colSpan={5} className="px-4 py-4">
                             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                               <div className="bg-white border border-stone-200 rounded-xl p-4 space-y-2">
-                                <h4 className="font-serif font-semibold text-sm text-stone-900">
-                                  Respostas da Avaliação Gratuita
-                                </h4>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h4 className="font-serif font-semibold text-sm text-stone-900">
+                                    Respostas da Avaliação Gratuita
+                                  </h4>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDownloadLeadFreePdf(lead)}
+                                    className="px-2.5 py-1 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 text-[11px]"
+                                  >
+                                    <Download className="w-3 h-3" />
+                                    <span>Baixar PDF Grátis</span>
+                                  </button>
+                                </div>
                                 <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-stone-700 tabular-nums">
                                   <p>
                                     <strong>Sexo:</strong>{' '}
