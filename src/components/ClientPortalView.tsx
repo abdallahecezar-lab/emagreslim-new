@@ -36,7 +36,8 @@ import type {
 import {
   exportAssessmentAnswersPdf,
   exportAssessmentPlanPdf,
-  exportFreeMappingPdf
+  exportFreeMappingPdf,
+  exportOnePageFridgePdf
 } from '../utils/pdfExport';
 import { DietDeliverableSection } from './DietDeliverableSection';
 
@@ -764,11 +765,19 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                               </button>
                               <button
                                 type="button"
+                                onClick={() => exportOnePageFridgePdf(record)}
+                                className="px-3.5 py-2 rounded-lg border border-[#03422A]/40 bg-[#03422A]/[0.04] hover:bg-[#03422A]/10 text-[#03422A] text-xs font-semibold inline-flex items-center gap-1.5"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>Dieta Resumida (1 Folha)</span>
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => exportAssessmentPlanPdf(record)}
                                 className="px-3.5 py-2 rounded-lg border border-stone-300 hover:bg-stone-50 text-stone-800 text-xs font-semibold inline-flex items-center gap-1.5"
                               >
                                 <Download className="w-3.5 h-3.5" />
-                                <span>Baixar Dieta (PDF)</span>
+                                <span>Plano Completo (PDF)</span>
                               </button>
                             </>
                           )}

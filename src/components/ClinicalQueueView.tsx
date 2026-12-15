@@ -18,7 +18,8 @@ import type { AssessmentRecord } from '../shared/types';
 import {
   exportAssessmentAnswersPdf,
   exportAssessmentPlanPdf,
-  exportFreeMappingPdf
+  exportFreeMappingPdf,
+  exportOnePageFridgePdf
 } from '../utils/pdfExport';
 
 interface ClinicalQueueViewProps {
@@ -415,14 +416,24 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                 </button>
 
                 {selectedAssessment.engineResult.prescription && (
-                  <button
-                    type="button"
-                    onClick={() => exportAssessmentPlanPdf(selectedAssessment)}
-                    className="px-3 py-1.5 rounded-lg border border-[#03422A] text-[#03422A] hover:bg-[#03422A]/5 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>PDF da Dieta</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => exportOnePageFridgePdf(selectedAssessment)}
+                      className="px-3 py-1.5 rounded-lg border border-[#03422A] bg-[#03422A]/[0.05] text-[#03422A] hover:bg-[#03422A]/10 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>PDF Resumido (1 Folha)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportAssessmentPlanPdf(selectedAssessment)}
+                      className="px-3 py-1.5 rounded-lg border border-[#03422A] text-[#03422A] hover:bg-[#03422A]/5 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>PDF da Dieta</span>
+                    </button>
+                  </>
                 )}
 
                 <button
