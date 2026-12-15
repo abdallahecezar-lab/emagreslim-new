@@ -151,7 +151,7 @@ export default function App() {
 
   const [formData, setFormData] = useState<AssessmentInput>(BLANK_ASSESSMENT_INPUT);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
-  const [orderId, setOrderId] = useState('ORD-2026-8841');
+  const [orderId, setOrderId] = useState('');
   const [includeChaFit21D, setIncludeChaFit21D] = useState(false);
   const [paidTotalBrl, setPaidTotalBrl] = useState(67.9);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -355,16 +355,20 @@ export default function App() {
       .then(async res => {
         const data = await res.json();
         if (res.ok && data.approved) {
-          if (data.formData) {
-            setFormData(data.formData);
+          const restoredForm = (data.formData || null) as AssessmentInput | null;
+          if (restoredForm) {
+            setFormData({ ...restoredForm, emailConfirmed: Boolean(data.emailConfirmed || restoredForm.emailConfirmed) });
           }
           const withChaFit = Boolean(data.includeChaFit21D);
           const totalVal = typeof data.totalAmountBrl === 'number' ? data.totalAmountBrl : withChaFit ? 95.8 : 67.9;
+          const isReassessmentOrder = restoredForm?.journeyType === 'reassessment';
+          const alreadyConfirmedEmail = Boolean(data.emailConfirmed || isReassessmentOrder);
           setOrderId(data.orderId);
           setIncludeChaFit21D(withChaFit);
           setPaidTotalBrl(totalVal);
-          setIsEmailVerified(Boolean(data.emailConfirmed));
-          setJourneyStep('checkout_auth');
+          setIsEmailVerified(alreadyConfirmedEmail);
+          setPaidBlock(1);
+          setJourneyStep(alreadyConfirmedEmail ? 'paid_6_blocks' : 'checkout_auth');
           if (markPurchaseFiredOnce(data.orderId)) {
             pushDataLayerEvent('purchase', {
               event_id: `purchase_${data.orderId}`,
@@ -376,9 +380,13 @@ export default function App() {
           }
           localStorage.removeItem(PENDING_DRAFT_KEY);
           showToast(
-            withChaFit
-              ? `Pagamento confirmado! Pedido ${data.orderId} (Plano + CháFit 21D).`
-              : `Pagamento confirmado no Mercado Pago! Pedido ${data.orderId}.`
+            isReassessmentOrder
+              ? `Pagamento confirmado! Pedido ${data.orderId}. Responda agora o questionário de reavaliação.`
+              : alreadyConfirmedEmail
+                ? `Pagamento confirmado! Pedido ${data.orderId}. Continue agora sua avaliação completa.`
+                : withChaFit
+                  ? `Pagamento confirmado! Pedido ${data.orderId} (Plano + CháFit 21D).`
+                  : `Pagamento confirmado no Mercado Pago! Pedido ${data.orderId}.`
           );
         } else if (mpStatus === 'pending') {
           setOrderId(returnedOrderId);
@@ -544,6 +552,39 @@ export default function App() {
     }
   };
 
+  const handleConfirmReturningProfile = async (confirmedProfile: AssessmentInput) => {
+    setIsSubmitting(true);
+    try {
+      setFormData(confirmedProfile);
+      await fetch('/api/free-mapping', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          journeyType: 'reassessment',
+          memberName: confirmedProfile.memberName,
+          email: confirmedProfile.email,
+          whatsapp: confirmedProfile.whatsapp,
+          sex: confirmedProfile.sex,
+          age: confirmedProfile.age,
+          weightKg: confirmedProfile.weightKg,
+          heightCm: confirmedProfile.heightCm,
+          targetWeightKg: confirmedProfile.targetWeightKg,
+          freePrimaryBarrier: confirmedProfile.freePrimaryBarrier,
+          waterIntakeLiters: confirmedProfile.waterIntakeLiters,
+          exerciseMinutesPerWeek: confirmedProfile.exerciseMinutesPerWeek,
+          returningConfirmation: true
+        })
+      });
+      setJourneyStep('free_result');
+      showToast('Perfil confirmado! Seu resultado e PDF grátis já estão prontos.');
+      if (adminToken) fetchAdminState(adminToken);
+    } catch {
+      setJourneyStep('free_result');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const handleApproveCheckout = async (withChaFit21D: boolean, couponCode?: string) => {
     setIsSubmitting(true);
     const expectedTotal = withChaFit21D ? 95.8 : 67.9;
@@ -592,12 +633,14 @@ export default function App() {
       const confirmedChaFit = Boolean(data.includeChaFit21D);
       const confirmedTotal =
         typeof data.totalAmountBrl === 'number' ? data.totalAmountBrl : expectedTotal;
+      const isReassessmentFlow = formData.journeyType === 'reassessment';
       setOrderId(data.orderId);
       setIncludeChaFit21D(confirmedChaFit);
       setPaidTotalBrl(confirmedTotal);
-      setIsEmailVerified(false);
-      setFormData(prev => ({ ...prev, emailConfirmed: false }));
-      setJourneyStep('checkout_auth');
+      setIsEmailVerified(isReassessmentFlow);
+      setFormData(prev => ({ ...prev, emailConfirmed: isReassessmentFlow }));
+      setPaidBlock(1);
+      setJourneyStep(isReassessmentFlow ? 'paid_6_blocks' : 'checkout_auth');
       if (markPurchaseFiredOnce(data.orderId)) {
         pushDataLayerEvent('purchase', {
           event_id: `purchase_${data.orderId}`,
@@ -608,9 +651,11 @@ export default function App() {
         });
       }
       showToast(
-        confirmedChaFit
-          ? `Pedido ${data.orderId} aprovado (Plano + CháFit 21D). Confirme seu e-mail para continuar.`
-          : `Pedido ${data.orderId} aprovado. Confirme seu e-mail para continuar.`
+        isReassessmentFlow
+          ? `Pagamento da reavaliação confirmado (${data.orderId}). Responda o questionário de evolução.`
+          : confirmedChaFit
+            ? `Pedido ${data.orderId} aprovado (Plano + CháFit 21D). Confirme seu e-mail para continuar.`
+            : `Pedido ${data.orderId} aprovado. Confirme seu e-mail para continuar.`
       );
       if (adminToken) fetchAdminState(adminToken);
     } catch {
@@ -906,6 +951,34 @@ export default function App() {
     }
   };
 
+  const handleDeleteAssessment = async (assessmentId: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`/api/admin/assessments/${encodeURIComponent(assessmentId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${adminToken}`
+        }
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Erro ao excluir avaliação.', 'error');
+        return;
+      }
+      if (data.state) {
+        applyAdminState(data.state);
+        const nextFirst = data.state.assessments?.[0]?.id || '';
+        setSelectedReviewId(nextFirst);
+      }
+      if (ownEvaluation?.id === assessmentId) {
+        setOwnEvaluation(null);
+      }
+      showToast(`Avaliação ${assessmentId} excluída com sucesso.`);
+    } catch {
+      showToast('Erro de rede ao excluir avaliação.', 'error');
+    }
+  };
+
   const handleCreateManualClient = async (
     payload: ManualClientGrantPayload & { formDataOverride?: AssessmentInput }
   ) => {
@@ -1124,6 +1197,7 @@ export default function App() {
                 memberName: memberName || baseInput.memberName,
                 email: email || baseInput.email,
                 whatsapp: whatsapp || baseInput.whatsapp,
+                emailConfirmed: true,
                 reassessmentFeedback: {
                   previousWeightKg: prevWeight,
                   adherenceScore: 3,
@@ -1138,10 +1212,12 @@ export default function App() {
                 }
               });
               setOwnEvaluation(null);
+              setOrderId('');
+              setIsEmailVerified(true);
+              setIncludeChaFit21D(false);
               setPaidBlock(1);
-              setJourneyStep('free_result');
+              setJourneyStep('reassessment_offer');
               navigateTo('/');
-              showToast('Modo Reavaliação ativado! Após confirmar o novo ciclo, você responderá o questionário exclusivo de evolução.');
             }}
             onResumePendingOrder={draft => {
               if (draft.formData) {
@@ -1211,6 +1287,7 @@ export default function App() {
                 currentEvaluation={currentEvaluation}
                 onLoadPreset={handleLoadPreset}
                 onCompleteFreeMapping={handleCompleteFreeMapping}
+                onConfirmReturningProfile={handleConfirmReturningProfile}
                 onApproveCheckout={handleApproveCheckout}
                 onAdminManualGrant={handleAdminManualGrantFromOffer}
                 onPurchaseChaFitUpsell={handlePurchaseChaFitUpsell}
@@ -1228,9 +1305,12 @@ export default function App() {
                 isSubmitting={isSubmitting}
                 freeQuizSessionKey={freeQuizSessionKey}
                 isAdminAuthenticated={isAdminAuthenticated}
+                onBackToClientPortal={() => navigateTo('/cliente')}
                 onNewFreeQuizSession={() => {
                   setPaidBlock(1);
                   setOwnEvaluation(null);
+                  setOrderId('');
+                  setIsEmailVerified(false);
                   setIncludeChaFit21D(false);
                   setPaidTotalBrl(67.9);
                   setFormData({ ...BLANK_ASSESSMENT_INPUT });
@@ -1243,6 +1323,7 @@ export default function App() {
               <LeadsCrmView
                 leads={leads}
                 assessments={assessments}
+                adminToken={adminToken || undefined}
                 onOpenAssessment={assessmentId => {
                   setSelectedReviewId(assessmentId);
                   setActiveTab('nutritionist_panel');
@@ -1261,6 +1342,7 @@ export default function App() {
                 onSendClarification={handleSendClarification}
                 onApproveAndRelease={handleApproveAndRelease}
                 onUpdatePatientInput={handleUpdatePatientInput}
+                onDeleteAssessment={handleDeleteAssessment}
               />
             )}
 
