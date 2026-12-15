@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { PRESET_SCENARIOS } from '../shared/catalog';
 import type { AssessmentInput, AssessmentRecord } from '../shared/types';
-import { exportAssessmentPlanPdf } from '../utils/pdfExport';
+import { exportAssessmentPlanPdf, exportOnePageFridgePdf } from '../utils/pdfExport';
 import { DietDeliverableSection } from './DietDeliverableSection';
 import { FreeAssessmentInteractive, FreeResultOfferSection } from './FreeAssessmentInteractive';
 import { LandingPageSection } from './LandingPageSection';
@@ -374,14 +374,24 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
                   </p>
                 </div>
                 <div className="flex flex-col items-start sm:items-end gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => exportAssessmentPlanPdf(currentEvaluation)}
-                    className="px-4 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>Baixar Plano Completo (PDF)</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => exportOnePageFridgePdf(currentEvaluation)}
+                      className="px-3.5 py-2.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Dieta Resumida (1 Folha)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportAssessmentPlanPdf(currentEvaluation)}
+                      className="px-4 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Baixar Plano Completo (PDF)</span>
+                    </button>
+                  </div>
                   <span className="text-[11px] font-mono text-stone-500 tabular-nums">
                     {currentEvaluation.id} · Avaliação #{currentEvaluation.assessmentNumber}
                   </span>
