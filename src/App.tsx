@@ -24,6 +24,7 @@ import type {
   EmailOutboxItem,
   GtmAuditEvent,
   LeadRecord,
+  MarketingCampaignRecord,
   RefundRequestRecord
 } from './shared/types';
 import {
@@ -44,6 +45,8 @@ interface AdminServerState {
   commissions?: AffiliateCommission[];
   payoutRequests?: AffiliatePayoutRequest[];
   refundRequests?: RefundRequestRecord[];
+  marketingCampaigns?: MarketingCampaignRecord[];
+  unsubscribedEmails?: string[];
 }
 
 const ADMIN_TOKEN_KEY = 'emagreslim_admin_token';
@@ -170,6 +173,8 @@ export default function App() {
   const [commissions, setCommissions] = useState<AffiliateCommission[]>([]);
   const [payoutRequests, setPayoutRequests] = useState<AffiliatePayoutRequest[]>([]);
   const [refundRequests, setRefundRequests] = useState<RefundRequestRecord[]>([]);
+  const [marketingCampaigns, setMarketingCampaigns] = useState<MarketingCampaignRecord[]>([]);
+  const [unsubscribedEmails, setUnsubscribedEmails] = useState<string[]>([]);
   const [selectedReviewId, setSelectedReviewId] = useState<string>('ASM-2026-0142');
   const [isLoadingState, setIsLoadingState] = useState(false);
   const [freeQuizSessionKey, setFreeQuizSessionKey] = useState(1);
@@ -193,7 +198,21 @@ export default function App() {
     if (Array.isArray(data.commissions)) setCommissions(data.commissions);
     if (Array.isArray(data.payoutRequests)) setPayoutRequests(data.payoutRequests);
     if (Array.isArray(data.refundRequests)) setRefundRequests(data.refundRequests);
+    if (Array.isArray(data.marketingCampaigns)) setMarketingCampaigns(data.marketingCampaigns);
+    if (Array.isArray(data.unsubscribedEmails)) setUnsubscribedEmails(data.unsubscribedEmails);
   }, []);
+
+  const activeNewsletterSubscribersCount = useMemo(() => {
+    const unsubSet = new Set(unsubscribedEmails.map(e => e.trim().toLowerCase()).filter(Boolean));
+    const unique = new Set<string>();
+    for (const lead of leads) {
+      const email = String(lead.email || '').trim().toLowerCase();
+      if (email && email.includes('@') && !unsubSet.has(email)) {
+        unique.add(email);
+      }
+    }
+    return unique.size;
+  }, [leads, unsubscribedEmails]);
 
   const fetchAdminState = useCallback(
     async (tokenToUse?: string) => {
@@ -1350,7 +1369,9 @@ export default function App() {
               <AdminBlogView
                 posts={blogPosts}
                 adminToken={adminToken}
+                activeSubscribersCount={activeNewsletterSubscribersCount}
                 onPostsUpdated={updatedPosts => setBlogPosts(updatedPosts)}
+                onCampaignsUpdated={updatedCampaigns => setMarketingCampaigns(updatedCampaigns)}
                 onOpenPublicBlog={slug => {
                   setActiveTab('lead_journey');
                   navigateTo(slug ? `/blog/${encodeURIComponent(slug)}` : '/blog');
@@ -1375,6 +1396,13 @@ export default function App() {
                 emailOutbox={emailOutbox}
                 gtmEvents={gtmEvents}
                 adminToken={adminToken || undefined}
+                leads={leads}
+                marketingCampaigns={marketingCampaigns}
+                unsubscribedEmails={unsubscribedEmails}
+                onCampaignsUpdated={(updatedCampaigns, updatedUnsub) => {
+                  setMarketingCampaigns(updatedCampaigns);
+                  if (Array.isArray(updatedUnsub)) setUnsubscribedEmails(updatedUnsub);
+                }}
               />
             )}
 
