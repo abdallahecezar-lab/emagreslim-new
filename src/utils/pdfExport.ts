@@ -44,6 +44,115 @@ function createHiDpiCanvas(logicalW: number, logicalH: number, scale = 3): {
   return { canvas, ctx };
 }
 
+/**
+ * Normaliza caracteres Unicode fora da faixa WinAnsi (ISO-8859-1) para evitar
+ * que a fonte Helvetica embutida do jsPDF entre em modo UTF-16 com espaçamento
+ * gigante entre letras (ex.: "d é f i c i t").
+ */
+export function sanitizePdfText(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/\u2192/g, '->')
+    .replace(/\u2190/g, '<-')
+    .replace(/\u2191/g, '^')
+    .replace(/\u2193/g, 'v')
+    .replace(/\u2265/g, '>=')
+    .replace(/\u2264/g, '<=')
+    .replace(/\u2248/g, '~')
+    .replace(/\u2022/g, '-')
+    .replace(/\u2713|\u2714/g, 'OK')
+    .replace(/\u2715|\u2716|\u2717/g, 'x')
+    .replace(/[\u201C\u201D\u00AB\u00BB]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\u2026/g, '...')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[^\x09\x0A\x20-\x7E\xA0-\xFF]/g, '');
+}
+
+function createSafePdfDoc(): jsPDF {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const origText = doc.text.bind(doc);
+  const origSplit = doc.splitTextToSize.bind(doc);
+  const origGetTextWidth = doc.getTextWidth.bind(doc);
+
+  const cleanInput = (val: unknown): unknown => {
+    if (typeof val === 'string') return sanitizePdfText(val);
+    if (Array.isArray(val)) return val.map(v => (typeof v === 'string' ? sanitizePdfText(v) : v));
+    return val;
+  };
+
+  (doc as unknown as { text: (...args: unknown[]) => jsPDF }).text = (
+    text: unknown,
+    ...rest: unknown[]
+  ) => (origText as (...a: unknown[]) => jsPDF)(cleanInput(text), ...rest);
+
+  (doc as unknown as { splitTextToSize: (t: string, maxLen: number, opts?: unknown) => string[] }).splitTextToSize = (
+    text: string,
+    maxLen: number,
+    opts?: unknown
+  ) => origSplit(sanitizePdfText(text), maxLen, opts as Record<string, unknown>);
+
+  doc.getTextWidth = (text: string) => origGetTextWidth(sanitizePdfText(text));
+
+  return doc;
+}
+
+function measureWrappedLines(
+  doc: jsPDF,
+  text: string,
+  maxWidthMm: number,
+  fontStyle: 'normal' | 'bold' = 'normal',
+  fontSize = 9
+): string[] {
+  doc.setFont('helvetica', fontStyle);
+  doc.setFontSize(fontSize);
+  return doc.splitTextToSize(sanitizePdfText(text), maxWidthMm) as string[];
+}
+
+function drawCanvasWrappedText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  lineHeight: number,
+  maxLines = 2
+): number {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return y;
+  const lines: string[] = [];
+  let current = words[0];
+
+  for (let i = 1; i < words.length; i++) {
+    const candidate = `${current} ${words[i]}`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = words[i];
+      if (lines.length >= maxLines - 1) {
+        // Junta o restante na última linha e trunca com reticências se exceder
+        const rest = [current, ...words.slice(i + 1)].join(' ');
+        let clipped = rest;
+        while (clipped.length > 3 && ctx.measureText(`${clipped}...`).width > maxWidth) {
+          clipped = clipped.slice(0, -1).trimEnd();
+        }
+        current = clipped === rest ? rest : `${clipped}...`;
+        break;
+      }
+    }
+  }
+  lines.push(current);
+
+  const finalLines = lines.slice(0, maxLines);
+  finalLines.forEach((line, idx) => {
+    ctx.fillText(line, x, y + idx * lineHeight);
+  });
+  return y + finalLines.length * lineHeight;
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -295,7 +404,7 @@ function renderTimelineRoadmapPng(params: {
 /** Ilustração 2: Proteção da Massa Magra vs Dieta Restritiva */
 function renderLeanMassIllustrationPng(exerciseLabel: string): string | null {
   const W = 720;
-  const H = 225;
+  const H = 236;
   const res = createHiDpiCanvas(W, H, 3);
   if (!res) return null;
   const { canvas, ctx } = res;
@@ -312,7 +421,7 @@ function renderLeanMassIllustrationPng(exerciseLabel: string): string | null {
   ctx.fillText('POR QUE PROTEGER A MASSA MAGRA ACELERA A QUEIMA DE GORDURA REAL', 24, 30);
 
   // Coluna esquerda: Dieta Radical (Alerta)
-  drawRoundedRect(ctx, 22, 46, 326, 158, 12);
+  drawRoundedRect(ctx, 22, 46, 326, 172, 12);
   ctx.fillStyle = '#FFF7ED';
   ctx.fill();
   ctx.strokeStyle = '#FED7AA';
@@ -320,92 +429,100 @@ function renderLeanMassIllustrationPng(exerciseLabel: string): string | null {
   ctx.stroke();
 
   ctx.fillStyle = '#9A3412';
-  ctx.font = 'bold 13px system-ui, -apple-system, sans-serif';
-  ctx.fillText('✕  Dietas radicais (cortes extremos)', 38, 70);
+  ctx.font = 'bold 12.5px system-ui, -apple-system, sans-serif';
+  ctx.fillText('✕  Dietas radicais (cortes extremos)', 38, 69);
 
   // Barras de composição corporal (perde músculo)
   ctx.fillStyle = '#78716C';
   ctx.font = '11px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Músculo / Massa Magra', 38, 98);
-  drawRoundedRect(ctx, 38, 105, 290, 14, 7);
+  ctx.fillText('Músculo / Massa Magra', 38, 96);
+  drawRoundedRect(ctx, 38, 103, 290, 14, 7);
   ctx.fillStyle = '#FDBA74';
   ctx.fill();
-  drawRoundedRect(ctx, 38, 105, 130, 14, 7);
+  drawRoundedRect(ctx, 38, 103, 130, 14, 7);
   ctx.fillStyle = '#EA580C';
   ctx.fill();
   ctx.fillStyle = '#9A3412';
   ctx.font = 'bold 10px system-ui, -apple-system, sans-serif';
-  ctx.fillText('QUEDA (-)', 176, 116);
+  ctx.fillText('QUEDA (-)', 176, 114);
 
   ctx.fillStyle = '#78716C';
   ctx.font = '11px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Metabolismo Basal & Energia', 38, 138);
-  drawRoundedRect(ctx, 38, 145, 290, 14, 7);
+  ctx.fillText('Metabolismo Basal & Energia', 38, 136);
+  drawRoundedRect(ctx, 38, 143, 290, 14, 7);
   ctx.fillStyle = '#FED7AA';
   ctx.fill();
-  drawRoundedRect(ctx, 38, 145, 110, 14, 7);
+  drawRoundedRect(ctx, 38, 143, 110, 14, 7);
   ctx.fillStyle = '#DC2626';
   ctx.fill();
 
   ctx.fillStyle = '#9A3412';
   ctx.font = '11px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Resultado: cansaço, fome noturna e efeito sanfona.', 38, 184);
+  drawCanvasWrappedText(
+    ctx,
+    'Resultado: cansaço, fome noturna e efeito sanfona.',
+    38,
+    181,
+    292,
+    15,
+    2
+  );
 
   // Coluna direita: Método EmagreSLIM (Proteção Muscular)
-  drawRoundedRect(ctx, 370, 46, 326, 158, 12);
+  drawRoundedRect(ctx, 370, 46, 326, 172, 12);
   ctx.fillStyle = '#ECFDF5';
   ctx.fill();
   ctx.strokeStyle = '#A7F3D0';
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
+  // Título enxuto com espaço garantido antes do ícone de haltere (sem colisão)
   ctx.fillStyle = '#03422A';
-  ctx.font = 'bold 13px system-ui, -apple-system, sans-serif';
-  ctx.fillText('✓  Estratégia EmagreSLIM (Déficit Inteligente)', 386, 70);
+  ctx.font = 'bold 12px system-ui, -apple-system, sans-serif';
+  ctx.fillText('✓  Estratégia EmagreSLIM (Déficit Inteligente)', 384, 69, 254);
 
-  // Ícone ilustrativo de músculo/haltere estilizado
+  // Ícone ilustrativo de músculo/haltere estilizado (alinhado à direita com folga)
   ctx.save();
   ctx.fillStyle = '#03422A';
-  drawRoundedRect(ctx, 636, 56, 44, 24, 8);
+  drawRoundedRect(ctx, 646, 54, 36, 22, 7);
   ctx.fill();
   ctx.strokeStyle = '#FFFFFF';
   ctx.lineWidth = 2;
-  // Barra haltere
   ctx.beginPath();
-  ctx.moveTo(646, 68);
-  ctx.lineTo(670, 68);
+  ctx.moveTo(654, 65);
+  ctx.lineTo(674, 65);
   ctx.stroke();
   ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(644, 62, 4, 12);
-  ctx.fillRect(668, 62, 4, 12);
+  ctx.fillRect(652, 60, 3.5, 10);
+  ctx.fillRect(672.5, 60, 3.5, 10);
   ctx.restore();
 
   ctx.fillStyle = '#334155';
   ctx.font = '11px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Massa Magra Preservada (Proteína + Movimento)', 386, 98);
-  drawRoundedRect(ctx, 386, 105, 290, 14, 7);
+  ctx.fillText('Massa Magra Preservada (Proteína + Movimento)', 386, 96);
+  drawRoundedRect(ctx, 386, 103, 290, 14, 7);
   ctx.fillStyle = '#D1FAE5';
   ctx.fill();
-  drawRoundedRect(ctx, 386, 105, 265, 14, 7);
+  drawRoundedRect(ctx, 386, 103, 265, 14, 7);
   ctx.fillStyle = '#03422A';
   ctx.fill();
   ctx.fillStyle = '#FFFFFF';
   ctx.font = 'bold 10px system-ui, -apple-system, sans-serif';
-  ctx.fillText('PROTEGIDA', 400, 116);
+  ctx.fillText('PROTEGIDA', 400, 114);
 
   ctx.fillStyle = '#334155';
   ctx.font = '11px system-ui, -apple-system, sans-serif';
-  ctx.fillText('Perda de Gordura Corporal Real', 386, 138);
-  drawRoundedRect(ctx, 386, 145, 290, 14, 7);
+  ctx.fillText('Perda de Gordura Corporal Real', 386, 136);
+  drawRoundedRect(ctx, 386, 143, 290, 14, 7);
   ctx.fillStyle = '#D1FAE5';
   ctx.fill();
-  drawRoundedRect(ctx, 386, 145, 240, 14, 7);
+  drawRoundedRect(ctx, 386, 143, 240, 14, 7);
   ctx.fillStyle = '#059669';
   ctx.fill();
 
   ctx.fillStyle = '#03422A';
   ctx.font = 'bold 11px system-ui, -apple-system, sans-serif';
-  ctx.fillText(`Foco atual: ${exerciseLabel}`, 386, 184);
+  drawCanvasWrappedText(ctx, `Foco atual: ${exerciseLabel}`, 386, 181, 294, 15, 2);
 
   return canvas.toDataURL('image/png');
 }
@@ -691,7 +808,7 @@ export function exportFreeMappingPdf(
   barrierTitle: string = input.freePrimaryBarrier || 'Barreira nutricional principal',
   barrierText: string = 'Estratégia estruturada pelo método EmagreSLIM para combinar saciedade, rotina real e déficit sustentável sem dietas extremas.'
 ): void {
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const doc = createSafePdfDoc();
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 16;
   const maxWidth = pageWidth - margin * 2;
@@ -709,19 +826,24 @@ export function exportFreeMappingPdf(
     `E-mail: ${input.email}${input.whatsapp ? `  |  WhatsApp: ${input.whatsapp}` : ''}`
   );
 
-  let y = 49;
+  let y = 48.5;
 
-  // Introdução calorosa e direta
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13.5);
+  // Introdução calorosa e direta (com quebra automática se nome for longo)
+  const greetingLines = measureWrappedLines(
+    doc,
+    `Olá, ${input.memberName}. Este é o retrato personalizado do seu ponto de partida:`,
+    maxWidth,
+    'bold',
+    12.5
+  );
   doc.setTextColor(28, 25, 23);
-  doc.text(`Olá, ${input.memberName}. Este é o retrato personalizado do seu ponto de partida:`, margin, y);
-  y += 8;
+  doc.text(greetingLines, margin, y);
+  y += greetingLines.length * 5.2 + 3;
 
   // 4 Cartões de KPI com bastante espaço
   const cardGap = 4;
   const cardW = (maxWidth - cardGap * 3) / 4;
-  const cardH = 26;
+  const cardH = 25;
   const kpis = [
     {
       label: 'PONTO DE PARTIDA',
@@ -745,7 +867,7 @@ export function exportFreeMappingPdf(
       label: 'AVALIAÇÕES ATÉ A META',
       value:
         analysis.kgToLose > 0
-          ? `${analysis.estimatedEvaluationsMin}–${analysis.estimatedEvaluationsMax} avaliações`
+          ? `${analysis.estimatedEvaluationsMin}-${analysis.estimatedEvaluationsMax} avaliações`
           : '1 avaliação',
       sub:
         analysis.kgToLose > 0
@@ -767,22 +889,22 @@ export function exportFreeMappingPdf(
     doc.roundedRect(cx, y, cardW, cardH, 3, 3, 'FD');
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.2);
+    doc.setFontSize(7.0);
     doc.setTextColor(k.highlight ? 3 : 120, k.highlight ? 66 : 113, k.highlight ? 42 : 108);
-    doc.text(k.label, cx + 3.5, y + 6.5);
+    doc.text(k.label, cx + 3.2, y + 6.2);
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11.5);
+    doc.setFontSize(11.0);
     doc.setTextColor(k.highlight ? 3 : 28, k.highlight ? 66 : 25, k.highlight ? 42 : 23);
-    doc.text(k.value, cx + 3.5, y + 14.5);
+    doc.text(k.value, cx + 3.2, y + 14.0);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.8);
+    doc.setFontSize(7.6);
     doc.setTextColor(87, 83, 78);
-    doc.text(k.sub, cx + 3.5, y + 21);
+    doc.text(k.sub, cx + 3.2, y + 20.4);
   });
 
-  y += cardH + 8;
+  y += cardH + 6.5;
 
   // Ilustração 1: Jornada por Ciclos de Avaliação
   const timelinePng = renderTimelineRoadmapPng({
@@ -793,9 +915,9 @@ export function exportFreeMappingPdf(
     dietKcal: analysis.estimatedDietKcal
   });
   if (timelinePng) {
-    const imgH = 48;
+    const imgH = 46;
     doc.addImage(timelinePng, 'PNG', margin, y, maxWidth, imgH);
-    y += imgH + 8;
+    y += imgH + 6.5;
   }
 
   // Ilustração 2: Massa Magra vs Cortes Radicais
@@ -803,40 +925,56 @@ export function exportFreeMappingPdf(
   if (leanPng) {
     const imgH = 56;
     doc.addImage(leanPng, 'PNG', margin, y, maxWidth, imgH);
-    y += imgH + 7;
+    y += imgH + 6.5;
   }
 
-  // Bloco textual sobre Atividade Física personalizada
+  // Bloco textual sobre Atividade Física personalizada (medição exata na fonte correta!)
+  const exTitleLines = measureWrappedLines(
+    doc,
+    `Orientação de Movimento: ${analysis.exerciseRecommendationTitle}`,
+    maxWidth - 12,
+    'bold',
+    9.8
+  );
+  const exerciseLines = measureWrappedLines(
+    doc,
+    analysis.exerciseRecommendationDetail,
+    maxWidth - 12,
+    'normal',
+    9.0
+  );
+  const exBoxH = 9.5 + exTitleLines.length * 4.5 + exerciseLines.length * 4.4;
   doc.setFillColor(255, 255, 255);
   doc.setDrawColor(231, 229, 228);
-  const exerciseLines = doc.splitTextToSize(analysis.exerciseRecommendationDetail, maxWidth - 12) as string[];
-  const exBoxH = 16 + exerciseLines.length * 4.8;
   doc.roundedRect(margin, y, maxWidth, exBoxH, 3, 3, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
+  doc.setFontSize(9.8);
   doc.setTextColor(3, 66, 42);
-  doc.text(`Orientação de Movimento: ${analysis.exerciseRecommendationTitle}`, margin + 6, y + 8);
+  doc.text(exTitleLines, margin + 6, y + 7.2);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.2);
+  doc.setFontSize(9.0);
   doc.setTextColor(68, 64, 60);
-  doc.text(exerciseLines, margin + 6, y + 14.5);
-  y += exBoxH + 6;
+  doc.text(exerciseLines, margin + 6, y + 7.2 + exTitleLines.length * 4.5 + 1.4);
+  y += exBoxH + 5;
 
   if (analysis.hasClinicalFlags) {
+    const flagLines = measureWrappedLines(
+      doc,
+      'Nota clínica importante: como você marcou condição de saúde ou histórico bariátrico, essa faixa calórica é educativa e no plano completo passa por revisão individual do nutricionista em até 24h.',
+      maxWidth - 12,
+      'bold',
+      8.4
+    );
+    const flagH = 7.5 + flagLines.length * 4.2;
     doc.setFillColor(255, 251, 235);
     doc.setDrawColor(253, 230, 138);
-    const flagLines = doc.splitTextToSize(
-      'Nota clínica importante: como você marcou condição de saúde ou histórico bariátrico, essa faixa calórica é educativa e no plano completo passa por revisão individual do nutricionista em até 24h.',
-      maxWidth - 12
-    ) as string[];
-    const flagH = 8 + flagLines.length * 4.5;
     doc.roundedRect(margin, y, maxWidth, flagH, 3, 3, 'FD');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
+    doc.setFontSize(8.4);
     doc.setTextColor(146, 64, 14);
-    doc.text(flagLines, margin + 6, y + 6.5);
+    doc.text(flagLines, margin + 6, y + 6.0);
   }
 
   // ===================== PÁGINA 2 =====================
@@ -862,35 +1000,36 @@ export function exportFreeMappingPdf(
   if (waterPng) {
     const waterH = 62;
     doc.addImage(waterPng, 'PNG', margin, y, maxWidth, waterH);
-    y += waterH + 10;
+    y += waterH + 9;
   }
 
-  // Seção Barreira Principal em Cartão Amplo
-  const barrierLines = doc.splitTextToSize(barrierText, maxWidth - 14) as string[];
-  const barrierBoxH = 22 + barrierLines.length * 5;
+  // Seção Barreira Principal em Cartão Amplo (título e corpo medidos na fonte exata)
+  const barrierTitleLines = measureWrappedLines(doc, barrierTitle, maxWidth - 14, 'bold', 12.2);
+  const barrierLines = measureWrappedLines(doc, barrierText, maxWidth - 14, 'normal', 9.2);
+  const barrierBoxH = 15 + barrierTitleLines.length * 5.2 + barrierLines.length * 4.6;
   doc.setFillColor(255, 255, 255);
   doc.setDrawColor(231, 229, 228);
   doc.roundedRect(margin, y, maxWidth, barrierBoxH, 3, 3, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.4);
   doc.setTextColor(3, 66, 42);
-  doc.text('SUA PRINCIPAL BARREIRA IDENTIFICADA', margin + 7, y + 8);
+  doc.text('SUA PRINCIPAL BARREIRA IDENTIFICADA', margin + 7, y + 7.5);
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13);
+  doc.setFontSize(12.2);
   doc.setTextColor(28, 25, 23);
-  doc.text(barrierTitle, margin + 7, y + 15.5);
+  doc.text(barrierTitleLines, margin + 7, y + 14.5);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
+  doc.setFontSize(9.2);
   doc.setTextColor(68, 64, 60);
-  doc.text(barrierLines, margin + 7, y + 22);
-  y += barrierBoxH + 10;
+  doc.text(barrierLines, margin + 7, y + 14.5 + barrierTitleLines.length * 5.2 + 1.2);
+  y += barrierBoxH + 9;
 
   // 3 Ajustes Práticos para Começar Ainda Esta Semana
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(12);
+  doc.setFontSize(11.8);
   doc.setTextColor(3, 66, 42);
   doc.text('3 Ajustes Práticos Para Você Começar Ainda Esta Semana', margin, y);
   y += 6;
@@ -900,16 +1039,16 @@ export function exportFreeMappingPdf(
       ? 'Antecipe um lanche estruturado cerca de 2h30 antes do horário em que sua fome costuma apertar (ex.: fruta + aveia ou proteína prática).'
       : 'Mantenha alimentos do seu dia a dia (arroz, feijão, pão, ovo) em porções medidas, evitando cortes radicais que geram abandono.',
     input.exerciseMinutesPerWeek === 0
-      ? 'Inclua 20 a 30 minutos de caminhada leve 3 vezes nesta semana — é o suficiente para começar a proteger massa magra e regular a fome.'
+      ? 'Inclua 20 a 30 minutos de caminhada leve 3 vezes nesta semana - é o suficiente para começar a proteger massa magra e regular a fome.'
       : 'Preserve seus treinos semanais e distribua proteína ao longo das refeições para perder gordura corporal sem flacidez nem queda de energia.',
     analysis.waterGapMl > 0
-      ? `Acrescente aos poucos +${analysis.waterGapMl} ml de água divididos nos 4 períodos do dia — muita gente confunde sede leve com vontade de beliscar.`
+      ? `Acrescente aos poucos +${analysis.waterGapMl} ml de água divididos nos 4 períodos do dia - muita gente confunde sede leve com vontade de beliscar.`
       : 'Continue dividindo seus copos de água nos 4 períodos do dia para manter intestino regular e boa saciedade.'
   ];
 
   tips.forEach((tip, idx) => {
-    const lines = doc.splitTextToSize(tip, maxWidth - 22) as string[];
-    const h = Math.max(18, 10 + lines.length * 4.8);
+    const lines = measureWrappedLines(doc, tip, maxWidth - 23, 'normal', 9.1);
+    const h = Math.max(17, 9 + lines.length * 4.5);
     doc.setFillColor(255, 255, 255);
     doc.setDrawColor(231, 229, 228);
     doc.roundedRect(margin, y, maxWidth, h, 3, 3, 'FD');
@@ -922,39 +1061,51 @@ export function exportFreeMappingPdf(
     doc.text(`0${idx + 1}`, margin + 9, y + h / 2 + 1.2, { align: 'center' });
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9.3);
+    doc.setFontSize(9.1);
     doc.setTextColor(41, 37, 36);
-    doc.text(lines, margin + 17, y + 7.5);
-    y += h + 4.5;
+    doc.text(lines, margin + 17, y + 7.2);
+    y += h + 4.2;
   });
 
-  y += 5;
+  y += 4;
 
   // Cartão final de próximo passo
-  doc.setFillColor(3, 66, 42);
-  doc.roundedRect(margin, y, maxWidth, 34, 3.5, 3.5, 'F');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(11.5);
-  doc.setTextColor(255, 255, 255);
-  doc.text(`Pronto para transformar ~${analysis.estimatedDietKcal} kcal/dia em um cardápio completo?`, margin + 7, y + 10);
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  doc.setTextColor(209, 250, 229);
-  const inviteLines = doc.splitTextToSize(
+  const inviteTitleLines = measureWrappedLines(
+    doc,
+    `Pronto para transformar ~${analysis.estimatedDietKcal} kcal/dia em um cardápio completo?`,
+    maxWidth - 14,
+    'bold',
+    11.0
+  );
+  const inviteLines = measureWrappedLines(
+    doc,
     'No Plano Completo EmagreSLIM, você recebe todas as refeições ajustadas ao seu dia (3 a 6 refeições), porções em medidas caseiras ilustradas, lista de substituições equivalentes e relatório PAN em 7 eixos.',
-    maxWidth - 14
-  ) as string[];
-  doc.text(inviteLines, margin + 7, y + 17.5);
+    maxWidth - 14,
+    'normal',
+    8.9
+  );
+  const inviteBoxH = 12 + inviteTitleLines.length * 5.0 + inviteLines.length * 4.3;
+  doc.setFillColor(3, 66, 42);
+  doc.roundedRect(margin, y, maxWidth, inviteBoxH, 3.5, 3.5, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11.0);
+  doc.setTextColor(255, 255, 255);
+  doc.text(inviteTitleLines, margin + 7, y + 8.5);
 
-  y += 40;
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
-  doc.setTextColor(120, 113, 108);
-  const ethicLines = doc.splitTextToSize(
+  doc.setFontSize(8.9);
+  doc.setTextColor(209, 250, 229);
+  doc.text(inviteLines, margin + 7, y + 8.5 + inviteTitleLines.length * 5.0 + 1.8);
+
+  y += inviteBoxH + 5.5;
+  const ethicLines = measureWrappedLines(
+    doc,
     'Nota ética: Este mapeamento inicial gratuito organiza sua estimativa metabólica, ciclos de ajuste alimentar, hidratação e ponto de partida. Ele não constitui diagnóstico clínico nem prescrição médica individualizada.',
-    maxWidth
-  ) as string[];
+    maxWidth,
+    'normal',
+    7.9
+  );
+  doc.setTextColor(120, 113, 108);
   doc.text(ethicLines, margin, y);
 
   doc.setPage(1);
@@ -968,18 +1119,6 @@ export function exportFreeMappingPdf(
     .replace(/[^a-zA-Z0-9]+/g, '_')
     .replace(/^_|_$/g, '');
   doc.save(`EmagreSLIM_Mapeamento_${safeName || 'Inicial'}.pdf`);
-}
-
-function measureWrappedLines(
-  doc: jsPDF,
-  text: string,
-  maxWidthMm: number,
-  fontStyle: 'normal' | 'bold' = 'normal',
-  fontSize = 9
-): string[] {
-  doc.setFont('helvetica', fontStyle);
-  doc.setFontSize(fontSize);
-  return doc.splitTextToSize(text, maxWidthMm) as string[];
 }
 
 const PDF_BAND_PALETTE: Record<
@@ -1021,7 +1160,7 @@ export function exportAssessmentPlanPdf(evaluation: AssessmentRecord): void {
   const { prescription, pan, feasibilityProfile, reviewedBy, reviewedByCrn } = evaluation.engineResult;
   if (!prescription) return;
 
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const doc = createSafePdfDoc();
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 14;
@@ -1621,7 +1760,7 @@ export function exportAssessmentPlanPdf(evaluation: AssessmentRecord): void {
 }
 
 export function exportAssessmentAnswersPdf(evaluation: AssessmentRecord): void {
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const doc = createSafePdfDoc();
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 15;
@@ -1845,7 +1984,7 @@ export function exportOnePageFridgePdf(evaluation: AssessmentRecord): void {
   const summary = buildOnePageFridgeSummary(evaluation);
   if (!summary) return;
 
-  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const doc = createSafePdfDoc();
   const pageWidth = doc.internal.pageSize.getWidth(); // 210
   const pageHeight = doc.internal.pageSize.getHeight(); // 297
   const margin = 12;
