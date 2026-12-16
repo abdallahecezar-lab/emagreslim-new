@@ -351,6 +351,8 @@ export interface LeadRecord {
   dietWhatsappSentAt?: string;
   assessmentId?: string;
   assessmentStatus?: AssessmentStatus;
+  isManualGrant?: boolean;
+  isCourtesy?: boolean;
   createdAt: string;
   updatedAt: string;
 }
