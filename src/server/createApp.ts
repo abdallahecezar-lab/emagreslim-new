@@ -20,6 +20,7 @@ import type {
   AffiliateProfile,
   AssessmentInput,
   AssessmentRecord,
+  AssessmentStatus,
   BlogPost,
   CouponRecord,
   EmailOutboxItem,
@@ -527,6 +528,59 @@ function verifyAdminToken(token: string | undefined): boolean {
   }
 }
 
+function signOrderResumeToken(orderId: string): string {
+  return crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`order-resume:${orderId.trim()}`)
+    .digest('base64url')
+    .slice(0, 32);
+}
+
+function verifyOrderResumeToken(orderId: string, token: string | undefined): boolean {
+  if (!orderId || !token) return false;
+  const expected = signOrderResumeToken(orderId);
+  const a = Buffer.from(token.trim());
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function buildPaidQuestionnaireUrl(baseUrl: string, orderId: string): string {
+  const token = signOrderResumeToken(orderId);
+  return `${baseUrl}/?mp_status=approved&order_id=${encodeURIComponent(orderId)}&resume_token=${encodeURIComponent(token)}`;
+}
+
+function buildPurchaseConfirmedEmailHtml(params: {
+  orderId: string;
+  totalAmountBrl: number;
+  includeChaFit21D?: boolean;
+  resumeUrl: string;
+  portalUrl: string;
+}): string {
+  const formattedTotal = params.totalAmountBrl.toLocaleString('pt-BR', {
+    style: 'currency',
+    currency: 'BRL'
+  });
+  return `
+    <div style="margin: 18px 0; padding: 18px; background: #ECFDF5; border: 1px solid #A7F3D0; border-radius: 12px;">
+      <p style="margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: #03422A;">
+        Pedido #${escapeHtml(params.orderId)} · ${escapeHtml(formattedTotal)}${params.includeChaFit21D ? ' (Plano + CháFit 21D)' : ''}
+      </p>
+      <p style="margin: 0 0 14px 0; font-size: 13px; line-height: 1.55; color: #1c1917;">
+        Clique no botão abaixo para abrir diretamente o seu <strong>Questionário Pago</strong> (com seus dados já puxados automaticamente) e liberar seu Plano Alimentar personalizado:
+      </p>
+      <p style="margin: 0 0 12px 0;">
+        <a href="${escapeHtml(params.resumeUrl)}" style="display: inline-block; padding: 13px 22px; background: #03422A; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; border-radius: 10px;">
+          Continuar Questionário Pago Agora →
+        </a>
+      </p>
+      <p style="margin: 0; font-size: 11px; color: #57534e; line-height: 1.5;">
+        Seu progresso é salvo automaticamente a cada etapa. Se precisar continuar depois, basta clicar novamente neste botão ou acessar a <a href="${escapeHtml(params.portalUrl)}" style="color: #03422A; font-weight: 600;">Área do Cliente</a>.
+      </p>
+    </div>
+  `;
+}
+
 function extractBearerToken(req: express.Request): string | undefined {
   const auth = req.headers.authorization;
   if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
@@ -825,6 +879,7 @@ async function sendRealEmail(params: {
   memberName: string;
   templateKey: EmailTemplateKey;
   assessmentNumber?: number;
+  orderId?: string;
   extraHtml?: string;
 }): Promise<{
   status: 'delivered' | 'failed' | 'unconfigured';
@@ -835,9 +890,11 @@ async function sendRealEmail(params: {
   const safeName = escapeHtml(params.memberName);
   const safeBody = escapeHtml(
     tpl.body
-      .replace('{{memberName}}', params.memberName)
-      .replace('{{assessmentNumber}}', String(params.assessmentNumber ?? 1))
-  );
+      .replace(/\{\{memberName\}\}/g, params.memberName)
+      .replace(/\{\{assessmentNumber\}\}/g, String(params.assessmentNumber ?? 1))
+      .replace(/\{\{orderId\}\}/g, params.orderId || '')
+      .replace(/\{\{email\}\}/g, params.to)
+  ).replace(/\n/g, '<br />');
 
   const html = `
     <div style="font-family: Arial, sans-serif; color: #1c1917; max-width: 640px; margin: 0 auto; padding: 20px; background: #F9F8F4;">
@@ -984,33 +1041,49 @@ function collectNewsletterRecipients(
   const unsubSet = new Set(
     (state.unsubscribedEmails || []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
   );
-  const byEmail = new Map<string, { email: string; memberName: string; isPaid: boolean }>();
+  const byEmail = new Map<
+    string,
+    { email: string; memberName: string; isPaid: boolean; isQuizIncomplete: boolean }
+  >();
 
-  const register = (rawEmail: unknown, rawName: unknown, isPaid: boolean) => {
+  const register = (
+    rawEmail: unknown,
+    rawName: unknown,
+    isPaid: boolean,
+    isQuizIncomplete = false
+  ) => {
     const email = String(rawEmail || '').trim().toLowerCase();
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return;
     const prev = byEmail.get(email);
     const name = String(rawName || '').trim() || prev?.memberName || 'Participante';
+    const nextIsPaid = Boolean(prev?.isPaid || isPaid);
+    // Só marca como quiz incompleto se o contato nunca concluiu avaliação grátis nem pagou
+    const nextIncomplete = nextIsPaid
+      ? false
+      : prev
+        ? prev.isQuizIncomplete && isQuizIncomplete
+        : isQuizIncomplete;
     byEmail.set(email, {
       email,
       memberName: name,
-      isPaid: Boolean(prev?.isPaid || isPaid)
+      isPaid: nextIsPaid,
+      isQuizIncomplete: nextIncomplete
     });
   };
 
   for (const lead of state.leads || []) {
     const isPaid = lead.stage === 'cliente_pago' || lead.stage === 'cliente_com_chafit';
-    register(lead.email, lead.memberName, isPaid);
+    register(lead.email, lead.memberName, isPaid, lead.stage === 'quiz_em_andamento');
   }
   for (const draft of Object.values(state.drafts || {})) {
-    register(draft.email, draft.memberName, draft.paymentStatus === 'approved');
+    register(draft.email, draft.memberName, draft.paymentStatus === 'approved', false);
   }
   for (const asm of state.assessments || []) {
-    register(asm.email, asm.memberName, true);
+    register(asm.email, asm.memberName, true, false);
   }
   for (const eml of state.emailOutbox || []) {
     if (eml.templateKey === 'free_mapping_summary') {
-      register(eml.recipientEmail, eml.memberName, false);
+      register(eml.recipientEmail, eml.memberName, false, false);
     }
   }
 
@@ -1020,11 +1093,16 @@ function collectNewsletterRecipients(
   for (const contact of byEmail.values()) {
     if (audience === 'leads_only' && contact.isPaid) continue;
     if (audience === 'paid_only' && !contact.isPaid) continue;
+    if (audience === 'quiz_incomplete' && (!contact.isQuizIncomplete || contact.isPaid)) continue;
     if (unsubSet.has(contact.email)) {
       skippedUnsubscribedCount += 1;
       continue;
     }
-    recipients.push(contact);
+    recipients.push({
+      email: contact.email,
+      memberName: contact.memberName,
+      isPaid: contact.isPaid
+    });
   }
 
   return { recipients, skippedUnsubscribedCount };
@@ -1342,6 +1420,7 @@ async function enqueueIdempotentEmail(
     memberName: string;
     templateKey: EmailTemplateKey;
     assessmentNumber?: number;
+    orderId?: string;
     extraHtml?: string;
   }
 ): Promise<EmailOutboxItem | null> {
@@ -1360,6 +1439,7 @@ async function enqueueIdempotentEmail(
     memberName: params.memberName,
     templateKey: params.templateKey,
     assessmentNumber: params.assessmentNumber,
+    orderId: params.orderId,
     extraHtml: params.extraHtml
   });
 
@@ -1898,6 +1978,7 @@ export function createApiApp(): express.Express {
   });
 
 const STAGE_PRIORITY: Record<LeadStage, number> = {
+  quiz_em_andamento: 0,
   lead_gratuito: 1,
   checkout_iniciado: 2,
   cliente_pago: 3,
@@ -1909,6 +1990,130 @@ function normalizeBrPhoneTail(raw?: string): string {
   if (digits.length < 10) return '';
   const withoutCountry = digits.length >= 12 && digits.startsWith('55') ? digits.slice(2) : digits;
   return withoutCountry.slice(-11);
+}
+
+function hydrateDraftFormDataFromStore(state: StoreState, draft: OrderDraft): AssessmentInput {
+  const emailNorm = draft.email.trim().toLowerCase();
+  const phoneTail = normalizeBrPhoneTail(draft.formData?.whatsapp);
+
+  const matchingLead = (state.leads || []).find(l => {
+    if (emailNorm && l.email.trim().toLowerCase() === emailNorm) return true;
+    if (phoneTail) {
+      const lTail = normalizeBrPhoneTail(l.whatsapp);
+      if (lTail && lTail.slice(-10) === phoneTail.slice(-10)) return true;
+    }
+    return false;
+  });
+
+  const matchingAsm = (state.assessments || []).find(a => {
+    if (emailNorm && a.email.trim().toLowerCase() === emailNorm) return true;
+    if (phoneTail) {
+      const aTail = normalizeBrPhoneTail(a.input?.whatsapp);
+      if (aTail && aTail.slice(-10) === phoneTail.slice(-10)) return true;
+    }
+    return false;
+  });
+
+  const base: AssessmentInput = {
+    ...PRESET_SCENARIOS.preset_a_eligible.data,
+    journeyType: 'new_profile',
+    memberName: draft.memberName || matchingLead?.memberName || matchingAsm?.memberName || '',
+    email: draft.email || matchingLead?.email || matchingAsm?.email || '',
+    whatsapp: matchingLead?.whatsapp || matchingAsm?.input?.whatsapp || '',
+    emailConfirmed: Boolean(draft.emailConfirmed || draft.email),
+    goalDescription: '',
+    deadlineEvent: '',
+    recentWeightChange: 'estavel',
+    healthConditions: ['nenhuma'],
+    pregnantOrBreastfeeding: false,
+    bariatricHistory: false,
+    fluidRestriction: false,
+    emergencySymptoms: false,
+    medications: '',
+    unknownMedicationDose: false,
+    allergies: '',
+    allergySeverityUnknown: false,
+    intolerances: '',
+    dietaryPreference: 'onivoro',
+    shiftWorker: false,
+    hasFridge: true,
+    hasMicrowave: true,
+    budgetPriority: false,
+    preferredMealCount: 4,
+    hungerPeakTime: 'tarde_noite',
+    hungerCauseContext: '',
+    lossOfControlFrequency: 'nunca_raramente',
+    purgingOrCompensation: false,
+    weekendChanges: '',
+    keepFoods: '',
+    avoidFoods: '',
+    previousAttempts: '',
+    whatWouldMakeHard: '',
+    firstWeekChange: '',
+    ...(matchingAsm?.input
+      ? {
+          sex: matchingAsm.input.sex,
+          age: matchingAsm.input.age,
+          weightKg: matchingAsm.input.weightKg,
+          heightCm: matchingAsm.input.heightCm,
+          targetWeightKg: matchingAsm.input.targetWeightKg,
+          freePrimaryBarrier: matchingAsm.input.freePrimaryBarrier,
+          waterIntakeLiters: matchingAsm.input.waterIntakeLiters,
+          exerciseMinutesPerWeek: matchingAsm.input.exerciseMinutesPerWeek,
+          whatsapp: matchingAsm.input.whatsapp || ''
+        }
+      : {}),
+    ...(matchingLead
+      ? {
+          sex: matchingLead.sex || undefined,
+          age: matchingLead.age > 0 ? matchingLead.age : undefined,
+          weightKg: matchingLead.weightKg > 0 ? matchingLead.weightKg : undefined,
+          heightCm: matchingLead.heightCm > 0 ? matchingLead.heightCm : undefined,
+          targetWeightKg: matchingLead.targetWeightKg > 0 ? matchingLead.targetWeightKg : undefined,
+          freePrimaryBarrier: matchingLead.primaryBarrier || undefined,
+          whatsapp: matchingLead.whatsapp || undefined
+        }
+      : {}),
+    ...(draft.formData || {})
+  };
+
+  return {
+    ...base,
+    memberName: draft.formData?.memberName?.trim() || draft.memberName || base.memberName,
+    email: draft.formData?.email?.trim() || draft.email || base.email,
+    whatsapp:
+      draft.formData?.whatsapp?.trim() ||
+      matchingLead?.whatsapp?.trim() ||
+      matchingAsm?.input?.whatsapp?.trim() ||
+      '',
+    emailConfirmed: Boolean(draft.emailConfirmed || base.email)
+  };
+}
+
+function findPendingApprovedDraftForContact(
+  state: StoreState,
+  params: { email?: string; whatsapp?: string }
+): OrderDraft | null {
+  const emailNorm = (params.email || '').trim().toLowerCase();
+  const phoneTail = normalizeBrPhoneTail(params.whatsapp);
+  if (!emailNorm && !phoneTail) return null;
+
+  const submittedOrderIds = new Set((state.assessments || []).map(a => a.orderId));
+  const candidates = Object.values(state.drafts || {}).filter(d => {
+    if (d.paymentStatus !== 'approved') return false;
+    if (submittedOrderIds.has(d.orderId)) return false;
+    const dEmail = (d.email || d.formData?.email || '').trim().toLowerCase();
+    const dPhoneTail = normalizeBrPhoneTail(d.formData?.whatsapp);
+    const emailMatch = Boolean(emailNorm && dEmail && dEmail === emailNorm);
+    const phoneMatch = Boolean(
+      phoneTail && dPhoneTail && dPhoneTail.slice(-10) === phoneTail.slice(-10)
+    );
+    return emailMatch || phoneMatch;
+  });
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return candidates[0];
 }
 
 function upsertLeadRecord(
@@ -1926,18 +2131,39 @@ function upsertLeadRecord(
     stage: LeadStage;
     orderId?: string;
     totalAmountBrl?: number;
+    lastFreeStep?: number;
+    lastFreeStepLabel?: string;
+    lastPaidStep?: number;
+    lastPaidStepLabel?: string;
+    paidTotalSteps?: number;
+    paidQuestionnaireStatus?: 'pending_questionnaire' | 'completed';
+    resumePaidUrl?: string;
+    paidAt?: string;
+    paidReminderSentAt?: string;
+    paidReminderChannel?: 'email' | 'whatsapp' | 'auto_email';
+    dietWhatsappSentAt?: string;
+    assessmentId?: string;
+    assessmentStatus?: AssessmentStatus;
     timestamp?: string;
+    preserveTimestamp?: boolean;
   }
 ): void {
   const emailNorm = incoming.email.trim().toLowerCase();
-  if (!emailNorm || !emailNorm.includes('@')) return;
   const incomingPhoneTail = normalizeBrPhoneTail(incoming.whatsapp);
-  const nowIso = incoming.timestamp || new Date().toISOString();
-  let idx = list.findIndex(item => item.email.trim().toLowerCase() === emailNorm);
+  if ((!emailNorm || !emailNorm.includes('@')) && !incomingPhoneTail) return;
+
+  const incomingTs = incoming.timestamp && !Number.isNaN(Date.parse(incoming.timestamp))
+    ? incoming.timestamp
+    : undefined;
+  const fallbackNowIso = incoming.preserveTimestamp ? incomingTs || '' : incomingTs || new Date().toISOString();
+  let idx =
+    emailNorm && emailNorm.includes('@')
+      ? list.findIndex(item => item.email.trim().toLowerCase() === emailNorm)
+      : -1;
   if (idx === -1 && incomingPhoneTail) {
     idx = list.findIndex(item => {
       const existingTail = normalizeBrPhoneTail(item.whatsapp);
-      return Boolean(existingTail && existingTail === incomingPhoneTail);
+      return Boolean(existingTail && existingTail.slice(-10) === incomingPhoneTail.slice(-10));
     });
   }
 
@@ -1945,21 +2171,67 @@ function upsertLeadRecord(
     const prev = list[idx];
     const nextStage =
       STAGE_PRIORITY[incoming.stage] >= STAGE_PRIORITY[prev.stage] ? incoming.stage : prev.stage;
+    const nextFreeStep =
+      typeof incoming.lastFreeStep === 'number'
+        ? Math.max(incoming.lastFreeStep, prev.lastFreeStep || 0)
+        : prev.lastFreeStep;
+    const nextFreeLabel =
+      typeof incoming.lastFreeStep === 'number' &&
+      incoming.lastFreeStep >= (prev.lastFreeStep || 0) &&
+      incoming.lastFreeStepLabel
+        ? incoming.lastFreeStepLabel
+        : prev.lastFreeStepLabel;
+
+    let nextCreatedAt = prev.createdAt;
+    let nextUpdatedAt = prev.updatedAt;
+    if (incoming.preserveTimestamp) {
+      if (incomingTs) {
+        const incMs = Date.parse(incomingTs);
+        const prevUpdMs = Date.parse(prev.updatedAt || '');
+        const prevCrMs = Date.parse(prev.createdAt || '');
+        if (!Number.isFinite(prevUpdMs) || incMs > prevUpdMs) {
+          nextUpdatedAt = incomingTs;
+        }
+        if (!Number.isFinite(prevCrMs) || incMs < prevCrMs) {
+          nextCreatedAt = incomingTs;
+        }
+      }
+    } else {
+      nextUpdatedAt = fallbackNowIso;
+    }
+
     list[idx] = {
       ...prev,
-      email: prev.email || incoming.email.trim(),
+      email: (incoming.email.trim().includes('@') ? incoming.email.trim() : '') || prev.email,
       memberName: incoming.memberName?.trim() || prev.memberName,
       whatsapp: incoming.whatsapp?.trim() || prev.whatsapp,
       sex: incoming.sex || prev.sex,
-      age: incoming.age ?? prev.age,
-      weightKg: incoming.weightKg ?? prev.weightKg,
-      heightCm: incoming.heightCm ?? prev.heightCm,
-      targetWeightKg: incoming.targetWeightKg ?? prev.targetWeightKg,
+      age: incoming.age && incoming.age > 0 ? incoming.age : prev.age,
+      weightKg: incoming.weightKg && incoming.weightKg > 0 ? incoming.weightKg : prev.weightKg,
+      heightCm: incoming.heightCm && incoming.heightCm > 0 ? incoming.heightCm : prev.heightCm,
+      targetWeightKg:
+        incoming.targetWeightKg && incoming.targetWeightKg > 0
+          ? incoming.targetWeightKg
+          : prev.targetWeightKg,
       primaryBarrier: incoming.primaryBarrier || prev.primaryBarrier,
       stage: nextStage,
       orderId: incoming.orderId || prev.orderId,
       totalAmountBrl: incoming.totalAmountBrl ?? prev.totalAmountBrl,
-      updatedAt: nowIso
+      lastFreeStep: nextFreeStep,
+      lastFreeStepLabel: nextFreeLabel,
+      lastPaidStep: incoming.lastPaidStep ?? prev.lastPaidStep,
+      lastPaidStepLabel: incoming.lastPaidStepLabel ?? prev.lastPaidStepLabel,
+      paidTotalSteps: incoming.paidTotalSteps ?? prev.paidTotalSteps,
+      paidQuestionnaireStatus: incoming.paidQuestionnaireStatus ?? prev.paidQuestionnaireStatus,
+      resumePaidUrl: incoming.resumePaidUrl ?? prev.resumePaidUrl,
+      paidAt: incoming.paidAt ?? prev.paidAt,
+      paidReminderSentAt: incoming.paidReminderSentAt ?? prev.paidReminderSentAt,
+      paidReminderChannel: incoming.paidReminderChannel ?? prev.paidReminderChannel,
+      dietWhatsappSentAt: incoming.dietWhatsappSentAt ?? prev.dietWhatsappSentAt,
+      assessmentId: incoming.assessmentId ?? prev.assessmentId,
+      assessmentStatus: incoming.assessmentStatus ?? prev.assessmentStatus,
+      createdAt: nextCreatedAt,
+      updatedAt: nextUpdatedAt
     };
     return;
   }
@@ -1978,12 +2250,131 @@ function upsertLeadRecord(
     stage: incoming.stage,
     orderId: incoming.orderId,
     totalAmountBrl: incoming.totalAmountBrl,
-    createdAt: nowIso,
-    updatedAt: nowIso
+    lastFreeStep: incoming.lastFreeStep,
+    lastFreeStepLabel: incoming.lastFreeStepLabel,
+    lastPaidStep: incoming.lastPaidStep,
+    lastPaidStepLabel: incoming.lastPaidStepLabel,
+    paidTotalSteps: incoming.paidTotalSteps,
+    paidQuestionnaireStatus: incoming.paidQuestionnaireStatus,
+    resumePaidUrl: incoming.resumePaidUrl,
+    paidAt: incoming.paidAt,
+    paidReminderSentAt: incoming.paidReminderSentAt,
+    paidReminderChannel: incoming.paidReminderChannel,
+    dietWhatsappSentAt: incoming.dietWhatsappSentAt,
+    assessmentId: incoming.assessmentId,
+    assessmentStatus: incoming.assessmentStatus,
+    createdAt: fallbackNowIso,
+    updatedAt: fallbackNowIso
   });
 }
 
-function buildSyncedLeads(state: StoreState): LeadRecord[] {
+const PAID_REMINDER_MIN_DELAY_MINUTES = 30;
+const PAID_REMINDER_MAX_AUTO_AGE_MINUTES = 72 * 60;
+
+function hasAssessmentSubmittedForDraft(state: StoreState, draft: OrderDraft): boolean {
+  const emailNorm = (draft.email || '').trim().toLowerCase();
+  const paidMs = Date.parse(draft.paidAt || draft.updatedAt || '');
+  return (state.assessments || []).some(asm => {
+    if (asm.orderId === draft.orderId) return true;
+    if (emailNorm && asm.email.trim().toLowerCase() === emailNorm && Number.isFinite(paidMs)) {
+      const subMs = Date.parse(asm.submittedAt || '');
+      if (Number.isFinite(subMs) && subMs >= paidMs - 60_000) return true;
+    }
+    return false;
+  });
+}
+
+function getMinutesSincePaid(paidAtIso?: string): number | null {
+  if (!paidAtIso) return null;
+  const ms = Date.parse(paidAtIso);
+  if (!Number.isFinite(ms)) return null;
+  return Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+}
+
+function buildPaidReminderCopy(firstName: string): {
+  subject: string;
+  headline: string;
+  bodyText: string;
+  ctaLabel: string;
+} {
+  return {
+    subject: `${firstName}, seu pagamento foi confirmado — preencha suas respostas EmagreSLIM`,
+    headline: 'Pagamento confirmado! Falta só responder o questionário',
+    bodyText:
+      'Olá {{nome}}, seu pagamento foi confirmado mas ainda não recebemos suas respostas para enviar seu plano individualizado. Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar.\n\nEmagreSLIM, você Slim.',
+    ctaLabel: 'Preencher Perguntas e Receber meu Plano'
+  };
+}
+
+async function processDuePaidReminders(state: StoreState, baseUrl: string): Promise<number> {
+  if (!baseUrl) return 0;
+  const unsubSet = new Set(
+    (state.unsubscribedEmails || []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
+  );
+  let sentCount = 0;
+
+  for (const draft of Object.values(state.drafts || {})) {
+    // Trava 1: Somente pedidos com pagamento efetivamente aprovado
+    if (draft.paymentStatus !== 'approved') continue;
+    // Trava 2: Nunca envia se já existe avaliação entregue para este pedido ou após este pagamento
+    if (hasAssessmentSubmittedForDraft(state, draft)) continue;
+    // Trava 3: Nunca envia mais de uma vez automaticamente
+    if (draft.paidReminderSentAt) continue;
+
+    const emailNorm = (draft.email || '').trim().toLowerCase();
+    if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) continue;
+    if (unsubSet.has(emailNorm)) continue;
+
+    // Trava 4: Somente após 30 minutos do pagamento (e dentro de 72h para não disparar pedidos antigos)
+    const elapsedMin = getMinutesSincePaid(draft.paidAt || draft.updatedAt);
+    if (
+      elapsedMin === null ||
+      elapsedMin < PAID_REMINDER_MIN_DELAY_MINUTES ||
+      elapsedMin > PAID_REMINDER_MAX_AUTO_AGE_MINUTES
+    ) {
+      continue;
+    }
+
+    // Trava 5: Lock atômico no banco para impedir duplicidade em requisições paralelas
+    const claimed = await claimConversionEventId({
+      eventId: `paid_reminder_30m:${draft.orderId}`,
+      eventName: 'paid_reminder_30m',
+      orderId: draft.orderId
+    });
+    if (!claimed) continue;
+
+    const firstName = (draft.memberName || 'Olá').trim().split(/\s+/)[0] || 'Olá';
+    const copy = buildPaidReminderCopy(firstName);
+    const resumeUrl = buildPaidQuestionnaireUrl(baseUrl, draft.orderId);
+
+    try {
+      const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+        type: 'campaign',
+        subject: copy.subject,
+        headline: copy.headline,
+        eyebrow: `Pedido ${draft.orderId} confirmado`,
+        bodyText: copy.bodyText,
+        ctaLabel: copy.ctaLabel,
+        ctaUrl: resumeUrl,
+        audience: 'all',
+        testEmail: emailNorm
+      });
+      draft.paidReminderSentAt = new Date().toISOString();
+      draft.paidReminderChannel = 'auto_email';
+      await updateConversionEventStatus({
+        eventId: `paid_reminder_30m:${draft.orderId}`,
+        status: blast.failedCount > 0 ? 'failed' : 'sent'
+      });
+      sentCount += 1;
+    } catch (err) {
+      console.error('Auto 30m paid reminder error:', draft.orderId, err);
+    }
+  }
+
+  return sentCount;
+}
+
+function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
   const merged: LeadRecord[] = (state.leads || []).map(l => ({ ...l }));
 
   for (const draft of Object.values(state.drafts || {})) {
@@ -1993,6 +2384,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           ? 'cliente_com_chafit'
           : 'cliente_pago'
         : 'checkout_iniciado';
+    const isPendingPaidQuestionnaire =
+      draft.paymentStatus === 'approved' && !hasAssessmentSubmittedForDraft(state, draft);
+    const totalPaidSteps =
+      draft.paidTotalSteps || (draft.formData?.journeyType === 'reassessment' ? 11 : 18);
+
     upsertLeadRecord(merged, {
       memberName: draft.memberName,
       email: draft.email,
@@ -2006,7 +2402,21 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       stage,
       orderId: draft.orderId,
       totalAmountBrl: draft.totalAmountBrl,
-      timestamp: draft.updatedAt
+      lastPaidStep: isPendingPaidQuestionnaire ? draft.currentPaidStep || 1 : undefined,
+      lastPaidStepLabel: isPendingPaidQuestionnaire
+        ? draft.paidStepLabel || 'Aguardando início do questionário pago'
+        : undefined,
+      paidTotalSteps: isPendingPaidQuestionnaire ? totalPaidSteps : undefined,
+      paidQuestionnaireStatus: isPendingPaidQuestionnaire ? 'pending_questionnaire' : undefined,
+      resumePaidUrl:
+        isPendingPaidQuestionnaire && baseUrl
+          ? buildPaidQuestionnaireUrl(baseUrl, draft.orderId)
+          : undefined,
+      paidAt: draft.paymentStatus === 'approved' ? draft.paidAt || draft.updatedAt : undefined,
+      paidReminderSentAt: draft.paidReminderSentAt,
+      paidReminderChannel: draft.paidReminderChannel,
+      timestamp: draft.updatedAt,
+      preserveTimestamp: true
     });
   }
 
@@ -2025,7 +2435,12 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       stage,
       orderId: asm.orderId,
       totalAmountBrl: asm.totalAmountBrl ?? (asm.includeChaFit21D ? 95.8 : 67.9),
-      timestamp: asm.submittedAt
+      paidQuestionnaireStatus: 'completed',
+      assessmentId: asm.id,
+      assessmentStatus: asm.status,
+      dietWhatsappSentAt: asm.dietWhatsappSentAt,
+      timestamp: asm.submittedAt,
+      preserveTimestamp: true
     });
   }
 
@@ -2034,22 +2449,66 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       upsertLeadRecord(merged, {
         memberName: eml.memberName,
         email: eml.recipientEmail,
-        stage: 'lead_gratuito'
+        stage: 'lead_gratuito',
+        timestamp:
+          eml.createdAt && !Number.isNaN(Date.parse(eml.createdAt)) ? eml.createdAt : undefined,
+        preserveTimestamp: true
       });
     }
   }
 
-  return merged.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  // Garante que qualquer lead com pedido pago pendente mais recente exiba status pending_questionnaire + paidAt + link
+  for (const item of merged) {
+    const pendingDraft = findPendingApprovedDraftForContact(state, {
+      email: item.email,
+      whatsapp: item.whatsapp
+    });
+    if (pendingDraft && !hasAssessmentSubmittedForDraft(state, pendingDraft)) {
+      item.orderId = pendingDraft.orderId;
+      item.paidQuestionnaireStatus = 'pending_questionnaire';
+      item.lastPaidStep = pendingDraft.currentPaidStep || 1;
+      item.paidTotalSteps =
+        pendingDraft.paidTotalSteps ||
+        (pendingDraft.formData?.journeyType === 'reassessment' ? 11 : 18);
+      item.lastPaidStepLabel =
+        pendingDraft.paidStepLabel || 'Aguardando início do questionário pago';
+      item.paidAt = pendingDraft.paidAt || pendingDraft.updatedAt;
+      item.paidReminderSentAt = pendingDraft.paidReminderSentAt;
+      item.paidReminderChannel = pendingDraft.paidReminderChannel;
+      if (baseUrl) {
+        item.resumePaidUrl = buildPaidQuestionnaireUrl(baseUrl, pendingDraft.orderId);
+      }
+    }
+  }
+
+  return merged.sort((a, b) => {
+    const msA = Date.parse(a.updatedAt || a.createdAt || '');
+    const msB = Date.parse(b.updatedAt || b.createdAt || '');
+    const safeA = Number.isFinite(msA) ? msA : 0;
+    const safeB = Number.isFinite(msB) ? msB : 0;
+    return safeB - safeA;
+  });
 }
 
-  app.get('/api/admin/state', requireAdmin, async (_req, res) => {
+  app.get('/api/admin/state', requireAdmin, async (req, res) => {
     const state = await loadStore();
+    const baseUrl = resolvePublicBaseUrl(req);
+    let dirty = false;
     if (refreshMaturedCommissions(state)) {
+      dirty = true;
+    }
+    try {
+      const remindersSent = await processDuePaidReminders(state, baseUrl);
+      if (remindersSent > 0) dirty = true;
+    } catch (err) {
+      console.error('Background paid reminder check error:', err);
+    }
+    if (dirty) {
       await saveStore(state);
     }
     res.json({
       ...state,
-      leads: buildSyncedLeads(state)
+      leads: buildSyncedLeads(state, baseUrl)
     });
   });
 
@@ -2173,6 +2632,161 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
   });
 
   // =========================================================================
+  // SINCRONIZAÇÃO DE PROGRESSO DO QUIZ GRÁTIS + DETECÇÃO AUTOMÁTICA DE PEDIDO PAGO
+  // =========================================================================
+  app.post('/api/free-mapping/progress', async (req, res) => {
+    const body = req.body || {};
+    const memberName =
+      typeof body.memberName === 'string' ? body.memberName.trim().slice(0, 120) : '';
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase().slice(0, 160) : '';
+    const whatsapp = typeof body.whatsapp === 'string' ? body.whatsapp.trim().slice(0, 40) : '';
+    const stepNumber = Math.min(14, Math.max(1, Math.round(Number(body.stepNumber) || 1)));
+    const stepLabel =
+      typeof body.stepLabel === 'string' ? body.stepLabel.trim().slice(0, 90) : `Etapa ${stepNumber}/14`;
+
+    const hasValidEmail = Boolean(email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+    const phoneTail = normalizeBrPhoneTail(whatsapp);
+    if (!hasValidEmail && !phoneTail) {
+      res.status(400).json({ error: 'Informe um e-mail ou WhatsApp válido para salvar o progresso.' });
+      return;
+    }
+
+    const state = await loadStore();
+    if (!state.leads) state.leads = [];
+
+    const forceNewFreeAssessment = Boolean(body.forceNewFreeAssessment);
+
+    // 1. Prioridade máxima: verifica se essa pessoa JÁ PAGOU e tem questionário pago pendente!
+    const pendingDraft = findPendingApprovedDraftForContact(state, {
+      email: hasValidEmail ? email : undefined,
+      whatsapp
+    });
+
+    if (pendingDraft) {
+      const hydrated = hydrateDraftFormDataFromStore(state, pendingDraft);
+      res.json({
+        ok: true,
+        pendingPaidOrder: {
+          orderId: pendingDraft.orderId,
+          email: pendingDraft.email,
+          memberName: pendingDraft.memberName,
+          resumeToken: signOrderResumeToken(pendingDraft.orderId),
+          includeChaFit21D: Boolean(pendingDraft.includeChaFit21D),
+          totalAmountBrl:
+            typeof pendingDraft.totalAmountBrl === 'number'
+              ? pendingDraft.totalAmountBrl
+              : computeOrderTotalBrl(Boolean(pendingDraft.includeChaFit21D)),
+          currentPaidStep: pendingDraft.currentPaidStep || 1,
+          paidStepLabel: pendingDraft.paidStepLabel || '',
+          formData: hydrated
+        },
+        existingFreeLead: null
+      });
+      return;
+    }
+
+    // 2. Na Etapa 3 (contato), se não pediu explicitamente uma nova avaliação, checa se já fez avaliação grátis antes
+    if (stepNumber === 3 && !forceNewFreeAssessment) {
+      const syncedLeads = buildSyncedLeads(state);
+      const existingCompleted = syncedLeads.find(l => {
+        const isCompletedPrior =
+          l.stage !== 'quiz_em_andamento' && (l.weightKg > 0 || Boolean(l.primaryBarrier));
+        if (!isCompletedPrior) return false;
+        const emailMatches =
+          hasValidEmail && l.email && l.email.trim().toLowerCase() === email;
+        const leadPhoneTail = normalizeBrPhoneTail(l.whatsapp);
+        const phoneMatches =
+          Boolean(phoneTail && leadPhoneTail) &&
+          (leadPhoneTail === phoneTail || leadPhoneTail.slice(-10) === phoneTail.slice(-10));
+        return emailMatches || phoneMatches;
+      });
+
+      if (existingCompleted) {
+        const latestAsm = (state.assessments || []).find(
+          a => a.email.trim().toLowerCase() === existingCompleted.email.trim().toLowerCase()
+        );
+        res.json({
+          ok: true,
+          pendingPaidOrder: null,
+          existingFreeLead: {
+            leadId: existingCompleted.id,
+            dateIso: existingCompleted.updatedAt || existingCompleted.createdAt,
+            stage: existingCompleted.stage,
+            profile: {
+              memberName: existingCompleted.memberName || memberName || 'Participante',
+              email: existingCompleted.email || (hasValidEmail ? email : ''),
+              whatsapp: existingCompleted.whatsapp || whatsapp,
+              sex: existingCompleted.sex === 'masculino' ? 'masculino' : 'feminino',
+              age: existingCompleted.age > 0 ? existingCompleted.age : latestAsm?.input?.age || 34,
+              heightCm:
+                existingCompleted.heightCm > 0
+                  ? existingCompleted.heightCm
+                  : latestAsm?.input?.heightCm || 165,
+              weightKg:
+                existingCompleted.weightKg > 0
+                  ? existingCompleted.weightKg
+                  : latestAsm?.input?.weightKg || 75,
+              targetWeightKg:
+                existingCompleted.targetWeightKg > 0
+                  ? existingCompleted.targetWeightKg
+                  : latestAsm?.input?.targetWeightKg || 68,
+              primaryBarrier:
+                existingCompleted.primaryBarrier ||
+                latestAsm?.input?.freePrimaryBarrier ||
+                'fome_noturna_tarde',
+              waterIntakeLiters: latestAsm?.input?.waterIntakeLiters ?? 1.5,
+              exerciseMinutesPerWeek: latestAsm?.input?.exerciseMinutesPerWeek ?? 90
+            }
+          }
+        });
+        return;
+      }
+    }
+
+    const partial =
+      body.partialData && typeof body.partialData === 'object'
+        ? (body.partialData as Record<string, unknown>)
+        : {};
+
+    upsertLeadRecord(state.leads, {
+      memberName: memberName || 'Visitante',
+      email: hasValidEmail ? email : '',
+      whatsapp,
+      sex:
+        partial.sex === 'masculino'
+          ? 'masculino'
+          : partial.sex === 'feminino'
+            ? 'feminino'
+            : undefined,
+      age: typeof partial.age === 'number' && partial.age >= 12 && partial.age <= 110 ? partial.age : undefined,
+      weightKg:
+        typeof partial.weightKg === 'number' && partial.weightKg >= 30 && partial.weightKg <= 300
+          ? partial.weightKg
+          : undefined,
+      heightCm:
+        typeof partial.heightCm === 'number' && partial.heightCm >= 120 && partial.heightCm <= 230
+          ? partial.heightCm
+          : undefined,
+      targetWeightKg:
+        typeof partial.targetWeightKg === 'number' &&
+        partial.targetWeightKg >= 30 &&
+        partial.targetWeightKg <= 300
+          ? partial.targetWeightKg
+          : undefined,
+      primaryBarrier:
+        typeof partial.freePrimaryBarrier === 'string'
+          ? partial.freePrimaryBarrier.trim().slice(0, 120)
+          : undefined,
+      stage: 'quiz_em_andamento',
+      lastFreeStep: stepNumber,
+      lastFreeStepLabel: stepLabel
+    });
+
+    await saveStore(state);
+    res.json({ ok: true, pendingPaidOrder: null, existingFreeLead: null });
+  });
+
+  // =========================================================================
   // BUSCA DE PERFIL JÁ CADASTRADO (E-MAIL OU CELULAR) PARA EVITAR DUPLICATAS
   // =========================================================================
   app.post('/api/free-mapping/lookup', async (req, res) => {
@@ -2207,40 +2821,79 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       });
     }
 
-    if (!matched) {
+    // Mesmo que não haja lead na lista, checa diretamente se há pedido pago pendente!
+    const directPendingDraft = findPendingApprovedDraftForContact(state, {
+      email: mode === 'email' ? query : matched?.email,
+      whatsapp: mode === 'phone' ? query : matched?.whatsapp
+    });
+
+    if (!matched && !directPendingDraft) {
       res.json({ found: false });
       return;
     }
 
-    const matchedEmailNorm = matched.email.trim().toLowerCase();
+    const matchedEmailNorm = (matched?.email || directPendingDraft?.email || '').trim().toLowerCase();
     const latestAsm = (state.assessments || []).find(
       a => a.email.trim().toLowerCase() === matchedEmailNorm
     );
     const hasPaidPlan =
       Boolean(latestAsm) ||
-      matched.stage === 'cliente_pago' ||
-      matched.stage === 'cliente_com_chafit';
+      Boolean(directPendingDraft) ||
+      matched?.stage === 'cliente_pago' ||
+      matched?.stage === 'cliente_com_chafit';
+
+    const pendingPaidOrder = directPendingDraft
+      ? {
+          orderId: directPendingDraft.orderId,
+          resumeToken: signOrderResumeToken(directPendingDraft.orderId),
+          includeChaFit21D: Boolean(directPendingDraft.includeChaFit21D),
+          totalAmountBrl:
+            typeof directPendingDraft.totalAmountBrl === 'number'
+              ? directPendingDraft.totalAmountBrl
+              : computeOrderTotalBrl(Boolean(directPendingDraft.includeChaFit21D)),
+          currentPaidStep: directPendingDraft.currentPaidStep || 1,
+          paidStepLabel: directPendingDraft.paidStepLabel || '',
+          formData: hydrateDraftFormDataFromStore(state, directPendingDraft)
+        }
+      : null;
 
     res.json({
       found: true,
+      pendingPaidOrder,
       profile: {
-        memberName: matched.memberName,
-        email: matched.email,
-        whatsapp: matched.whatsapp,
-        sex: matched.sex === 'masculino' ? 'masculino' : 'feminino',
-        age: matched.age > 0 ? matched.age : latestAsm?.input?.age || 34,
-        heightCm: matched.heightCm > 0 ? matched.heightCm : latestAsm?.input?.heightCm || 165,
-        weightKg: matched.weightKg > 0 ? matched.weightKg : latestAsm?.input?.weightKg || 75,
+        memberName: matched?.memberName || directPendingDraft?.memberName || 'Membro EmagreSLIM',
+        email: matched?.email || directPendingDraft?.email || '',
+        whatsapp: matched?.whatsapp || directPendingDraft?.formData?.whatsapp || '',
+        sex: (matched?.sex || directPendingDraft?.formData?.sex) === 'masculino' ? 'masculino' : 'feminino',
+        age:
+          (matched?.age && matched.age > 0 ? matched.age : 0) ||
+          directPendingDraft?.formData?.age ||
+          latestAsm?.input?.age ||
+          34,
+        heightCm:
+          (matched?.heightCm && matched.heightCm > 0 ? matched.heightCm : 0) ||
+          directPendingDraft?.formData?.heightCm ||
+          latestAsm?.input?.heightCm ||
+          165,
+        weightKg:
+          (matched?.weightKg && matched.weightKg > 0 ? matched.weightKg : 0) ||
+          directPendingDraft?.formData?.weightKg ||
+          latestAsm?.input?.weightKg ||
+          75,
         targetWeightKg:
-          matched.targetWeightKg > 0
-            ? matched.targetWeightKg
-            : latestAsm?.input?.targetWeightKg || 68,
+          (matched?.targetWeightKg && matched.targetWeightKg > 0 ? matched.targetWeightKg : 0) ||
+          directPendingDraft?.formData?.targetWeightKg ||
+          latestAsm?.input?.targetWeightKg ||
+          68,
         primaryBarrier:
-          matched.primaryBarrier || latestAsm?.input?.freePrimaryBarrier || 'fome_noturna_tarde',
+          matched?.primaryBarrier ||
+          directPendingDraft?.formData?.freePrimaryBarrier ||
+          latestAsm?.input?.freePrimaryBarrier ||
+          'fome_noturna_tarde',
         waterIntakeLiters: latestAsm?.input?.waterIntakeLiters ?? 1.5,
         exerciseMinutesPerWeek: latestAsm?.input?.exerciseMinutesPerWeek ?? 90,
         hasPaidPlan,
-        updatedAt: matched.updatedAt
+        updatedAt: matched?.updatedAt || directPendingDraft?.updatedAt || new Date().toISOString()
       }
     });
   });
@@ -2331,8 +2984,8 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
             },
             external_reference: orderId,
             back_urls: {
-              success: `${baseUrl}/?mp_status=approved&order_id=${orderId}`,
-              pending: `${baseUrl}/?mp_status=pending&order_id=${orderId}`,
+              success: `${baseUrl}/?mp_status=approved&order_id=${orderId}&resume_token=${encodeURIComponent(signOrderResumeToken(orderId))}`,
+              pending: `${baseUrl}/?mp_status=pending&order_id=${orderId}&resume_token=${encodeURIComponent(signOrderResumeToken(orderId))}`,
               failure: `${baseUrl}/?mp_status=failure&order_id=${orderId}`
             },
             auto_return: 'approved',
@@ -2460,24 +3113,34 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       include_chafit_21d: includeChaFit21D,
       coupon_applied: Boolean(appliedCouponCode)
     });
+    const demoBaseUrl = resolvePublicBaseUrl(req);
     await enqueueIdempotentEmail(state, {
       idempotencyKey: `purchase:${orderId}`,
       recipientEmail: email,
       memberName,
       templateKey: 'purchase_confirmed',
-      assessmentNumber: 1
+      assessmentNumber: 1,
+      orderId,
+      extraHtml: buildPurchaseConfirmedEmailHtml({
+        orderId,
+        totalAmountBrl,
+        includeChaFit21D,
+        resumeUrl: buildPaidQuestionnaireUrl(demoBaseUrl, orderId),
+        portalUrl: `${demoBaseUrl}/cliente`
+      })
     });
 
     await saveStore(state);
     res.json({
       mode: 'demo_approved',
       orderId,
+      resumeToken: signOrderResumeToken(orderId),
       includeChaFit21D,
       totalAmountBrl,
       originalTotalBrl: baseTotalBrl,
       discountAmountBrl,
       couponCode: appliedCouponCode,
-      emailConfirmed: false
+      emailConfirmed: true
     });
   });
 
@@ -2491,12 +3154,32 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
 
     const state = await loadStore();
+
+    // Se este pedido JÁ teve a avaliação enviada, retorna o registro pronto para abrir os entregáveis!
+    const existingAssessment = (state.assessments || []).find(a => a.orderId === orderId);
+    if (existingAssessment) {
+      res.json({
+        approved: true,
+        alreadySubmitted: true,
+        orderId,
+        record: existingAssessment,
+        email: existingAssessment.email,
+        memberName: existingAssessment.memberName,
+        emailConfirmed: true,
+        includeChaFit21D: Boolean(existingAssessment.includeChaFit21D),
+        totalAmountBrl: existingAssessment.totalAmountBrl ?? PLAN_PRICE_BRL,
+        formData: existingAssessment.input
+      });
+      return;
+    }
+
     const draft = state.drafts[orderId];
     if (!draft) {
       res.status(404).json({ error: 'Pedido não encontrado.' });
       return;
     }
 
+    const baseUrl = resolvePublicBaseUrl(req);
     const includeChaFit21D = Boolean(draft.includeChaFit21D);
     const totalAmountBrl =
       typeof draft.totalAmountBrl === 'number'
@@ -2504,15 +3187,25 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         : computeOrderTotalBrl(includeChaFit21D);
 
     if (draft.paymentStatus === 'approved') {
+      const hydrated = hydrateDraftFormDataFromStore(state, draft);
+      if (draft.email && !draft.emailConfirmed) {
+        draft.emailConfirmed = true;
+        draft.formData = hydrated;
+        await saveStore(state);
+      }
       res.json({
         approved: true,
+        alreadySubmitted: false,
         orderId,
+        resumeToken: signOrderResumeToken(orderId),
         email: draft.email,
         memberName: draft.memberName,
-        emailConfirmed: draft.emailConfirmed,
+        emailConfirmed: Boolean(draft.emailConfirmed || draft.email),
         includeChaFit21D,
         totalAmountBrl,
-        formData: draft.formData
+        currentPaidStep: draft.currentPaidStep || 1,
+        paidStepLabel: draft.paidStepLabel || '',
+        formData: hydrated
       });
       return;
     }
@@ -2532,8 +3225,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
     if (check.approved) {
       draft.paymentStatus = 'approved';
+      draft.emailConfirmed = Boolean(draft.emailConfirmed || draft.email);
       draft.mpPaymentId = check.mpPaymentId;
       draft.updatedAt = new Date().toISOString();
+      const hydrated = hydrateDraftFormDataFromStore(state, draft);
+      draft.formData = hydrated;
       onOrderApprovedSideEffects(state, draft);
 
       recordSanitizedGtmEvent(state, 'paid_assessment_purchased', {
@@ -2547,7 +3243,15 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         recipientEmail: draft.email,
         memberName: draft.memberName,
         templateKey: 'purchase_confirmed',
-        assessmentNumber: 1
+        assessmentNumber: 1,
+        orderId,
+        extraHtml: buildPurchaseConfirmedEmailHtml({
+          orderId,
+          totalAmountBrl,
+          includeChaFit21D,
+          resumeUrl: buildPaidQuestionnaireUrl(baseUrl, orderId),
+          portalUrl: `${baseUrl}/cliente`
+        })
       });
       if (!draft.metaPurchaseSent) {
         draft.metaPurchaseSent = true;
@@ -2555,7 +3259,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           eventName: 'Purchase',
           eventId: `purchase_${orderId}`,
           email: draft.email,
-          phone: draft.formData?.whatsapp,
+          phone: hydrated.whatsapp,
           memberName: draft.memberName,
           fbp: draft.fbp,
           fbc: draft.fbc,
@@ -2563,7 +3267,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           clientUserAgent:
             draft.clientUserAgent ||
             (typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined),
-          eventSourceUrl: draft.eventSourceUrl || `${resolvePublicBaseUrl(req)}/`,
+          eventSourceUrl: draft.eventSourceUrl || `${baseUrl}/`,
           value: totalAmountBrl,
           contentName: includeChaFit21D
             ? 'Plano EmagreSLIM + Guia ChaFit 21D'
@@ -2578,13 +3282,17 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
       res.json({
         approved: true,
+        alreadySubmitted: false,
         orderId,
+        resumeToken: signOrderResumeToken(orderId),
         email: draft.email,
         memberName: draft.memberName,
-        emailConfirmed: draft.emailConfirmed,
+        emailConfirmed: Boolean(draft.emailConfirmed || draft.email),
         includeChaFit21D,
         totalAmountBrl,
-        formData: draft.formData
+        currentPaidStep: draft.currentPaidStep || 1,
+        paidStepLabel: draft.paidStepLabel || '',
+        formData: hydrated
       });
       return;
     }
@@ -2592,6 +3300,108 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     res.json({
       approved: false,
       status: check.status || draft.paymentStatus
+    });
+  });
+
+  // =========================================================================
+  // SINCRONIZAÇÃO DE PROGRESSO DO QUESTIONÁRIO PAGO (ETAPA POR ETAPA)
+  // =========================================================================
+  app.post('/api/orders/:orderId/progress', async (req, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    if (!orderId) {
+      res.status(400).json({ error: 'orderId obrigatório.' });
+      return;
+    }
+
+    const state = await loadStore();
+    const draft = state.drafts[orderId];
+    if (!draft) {
+      res.status(404).json({ error: 'Pedido não encontrado.' });
+      return;
+    }
+
+    if (draft.paymentStatus !== 'approved') {
+      res.status(403).json({ error: 'Aguardando confirmação do pagamento deste pedido.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const resumeToken = typeof body.resumeToken === 'string' ? body.resumeToken.trim() : '';
+    const incomingForm =
+      body.formData && typeof body.formData === 'object'
+        ? (body.formData as Partial<AssessmentInput>)
+        : {};
+    const incomingEmail =
+      typeof incomingForm.email === 'string' ? incomingForm.email.trim().toLowerCase() : '';
+    const draftEmailNorm = (draft.email || '').trim().toLowerCase();
+
+    // Autoriza somente com resumeToken HMAC válido OU e-mail titular exatamente igual ao do pedido já cadastrado
+    const tokenOk = verifyOrderResumeToken(orderId, resumeToken);
+    const emailOk = Boolean(draftEmailNorm && incomingEmail && incomingEmail === draftEmailNorm);
+    if (!tokenOk && !emailOk) {
+      res.status(403).json({ error: 'Token de retomada inválido para este pedido.' });
+      return;
+    }
+
+    const stepNumber = Math.min(25, Math.max(1, Math.round(Number(body.stepNumber) || 1)));
+    const totalSteps = Math.min(25, Math.max(1, Math.round(Number(body.totalSteps) || 18)));
+    const stepLabel =
+      typeof body.stepLabel === 'string'
+        ? body.stepLabel.trim().slice(0, 90)
+        : `Etapa ${stepNumber}/${totalSteps}`;
+
+    const mergedFormData: AssessmentInput = {
+      ...hydrateDraftFormDataFromStore(state, draft),
+      ...incomingForm,
+      emailConfirmed: true
+    };
+
+    const nextName = mergedFormData.memberName?.trim() || draft.memberName;
+    const nextEmail =
+      mergedFormData.email?.trim() && mergedFormData.email.includes('@')
+        ? mergedFormData.email.trim().toLowerCase()
+        : draft.email;
+
+    draft.memberName = nextName;
+    draft.email = nextEmail;
+    draft.emailConfirmed = true;
+    draft.currentPaidStep = stepNumber;
+    draft.paidTotalSteps = totalSteps;
+    draft.paidStepLabel = stepLabel;
+    draft.formData = {
+      ...mergedFormData,
+      memberName: nextName,
+      email: nextEmail,
+      emailConfirmed: true
+    };
+    draft.updatedAt = new Date().toISOString();
+
+    if (!state.leads) state.leads = [];
+    upsertLeadRecord(state.leads, {
+      memberName: nextName,
+      email: nextEmail,
+      whatsapp: mergedFormData.whatsapp,
+      sex: mergedFormData.sex,
+      age: mergedFormData.age,
+      weightKg: mergedFormData.weightKg,
+      heightCm: mergedFormData.heightCm,
+      targetWeightKg: mergedFormData.targetWeightKg,
+      primaryBarrier: mergedFormData.freePrimaryBarrier,
+      stage: draft.includeChaFit21D ? 'cliente_com_chafit' : 'cliente_pago',
+      orderId,
+      totalAmountBrl: draft.totalAmountBrl,
+      lastPaidStep: stepNumber,
+      lastPaidStepLabel: stepLabel,
+      paidTotalSteps: totalSteps,
+      paidQuestionnaireStatus: 'pending_questionnaire'
+    });
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      orderId,
+      currentPaidStep: stepNumber,
+      paidStepLabel: stepLabel
     });
   });
 
@@ -3069,8 +3879,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       }
 
       if (draft.paymentStatus !== 'approved') {
+        const webhookBaseUrl = resolvePublicBaseUrl(req);
         draft.paymentStatus = 'approved';
+        draft.emailConfirmed = Boolean(draft.emailConfirmed || draft.email);
         draft.mpPaymentId = paymentIdStr;
+        draft.formData = hydrateDraftFormDataFromStore(state, draft);
         draft.updatedAt = new Date().toISOString();
         onOrderApprovedSideEffects(state, draft);
 
@@ -3085,7 +3898,15 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           recipientEmail: draft.email,
           memberName: draft.memberName,
           templateKey: 'purchase_confirmed',
-          assessmentNumber: 1
+          assessmentNumber: 1,
+          orderId: extRef,
+          extraHtml: buildPurchaseConfirmedEmailHtml({
+            orderId: extRef,
+            totalAmountBrl,
+            includeChaFit21D,
+            resumeUrl: buildPaidQuestionnaireUrl(webhookBaseUrl, extRef),
+            portalUrl: `${webhookBaseUrl}/cliente`
+          })
         });
         if (!draft.metaPurchaseSent) {
           draft.metaPurchaseSent = true;
@@ -3918,10 +4739,13 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       .filter(d => !submittedOrderIds.has(d.orderId))
       .map(d => ({
         orderId: d.orderId,
+        resumeToken: signOrderResumeToken(d.orderId),
         includeChaFit21D: Boolean(d.includeChaFit21D),
         totalAmountBrl: d.totalAmountBrl ?? PLAN_PRICE_BRL,
+        currentPaidStep: d.currentPaidStep || 1,
+        paidStepLabel: d.paidStepLabel || '',
         updatedAt: d.updatedAt,
-        formData: d.formData || null
+        formData: hydrateDraftFormDataFromStore(state, d)
       }));
 
     const hasChaFit21D =
@@ -4462,7 +5286,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       }
       const audienceRaw = String(req.body?.audience || 'all');
       const audience: MarketingAudience =
-        audienceRaw === 'leads_only' || audienceRaw === 'paid_only' ? audienceRaw : 'all';
+        audienceRaw === 'leads_only' ||
+        audienceRaw === 'paid_only' ||
+        audienceRaw === 'quiz_incomplete'
+          ? audienceRaw
+          : 'all';
       const baseUrl = resolvePublicBaseUrl(req);
       const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
         type: 'blog_post',
@@ -4586,7 +5414,11 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       const testEmail = typeof body.testEmail === 'string' ? body.testEmail.trim().toLowerCase() : '';
       const audienceRaw = String(body.audience || 'all');
       const audience: MarketingAudience =
-        audienceRaw === 'leads_only' || audienceRaw === 'paid_only' ? audienceRaw : 'all';
+        audienceRaw === 'leads_only' ||
+        audienceRaw === 'paid_only' ||
+        audienceRaw === 'quiz_incomplete'
+          ? audienceRaw
+          : 'all';
 
       if (subject.length < 3) {
         res.status(400).json({ error: 'Informe um assunto com pelo menos 3 caracteres.' });
@@ -4990,12 +5822,31 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       });
     }
 
+    const manualBaseUrl = resolvePublicBaseUrl(req);
+    await enqueueIdempotentEmail(state, {
+      idempotencyKey: `purchase:${orderId}`,
+      recipientEmail: email,
+      memberName,
+      templateKey: 'purchase_confirmed',
+      assessmentNumber: 1,
+      orderId,
+      extraHtml: buildPurchaseConfirmedEmailHtml({
+        orderId,
+        totalAmountBrl,
+        includeChaFit21D,
+        resumeUrl: buildPaidQuestionnaireUrl(manualBaseUrl, orderId),
+        portalUrl: `${manualBaseUrl}/cliente`
+      })
+    });
+
     await saveStore(state);
     res.json({
       ok: true,
       orderId,
+      resumeToken: signOrderResumeToken(orderId),
+      resumePaidUrl: buildPaidQuestionnaireUrl(manualBaseUrl, orderId),
       draft,
-      state: { ...state, leads: buildSyncedLeads(state) }
+      state: { ...state, leads: buildSyncedLeads(state, manualBaseUrl) }
     });
   });
 
@@ -5124,8 +5975,8 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
               },
               external_reference: orderId,
               back_urls: {
-                success: `${baseUrl}/?mp_status=approved&order_id=${orderId}`,
-                pending: `${baseUrl}/?mp_status=pending&order_id=${orderId}`,
+                success: `${baseUrl}/?mp_status=approved&order_id=${orderId}&resume_token=${encodeURIComponent(signOrderResumeToken(orderId))}`,
+                pending: `${baseUrl}/?mp_status=pending&order_id=${orderId}&resume_token=${encodeURIComponent(signOrderResumeToken(orderId))}`,
                 failure: `${baseUrl}/?mp_status=failure&order_id=${orderId}`
               },
               auto_return: 'approved',
@@ -5224,7 +6075,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         ok: true,
         mode: 'demo_preview',
         orderId,
-        paymentUrl: `${baseUrl}/?mp_status=approved&order_id=${orderId}`,
+        paymentUrl: buildPaidQuestionnaireUrl(baseUrl, orderId),
         totalAmountBrl
       });
     } catch (err) {
@@ -5239,6 +6090,227 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
   app.post('/api/admin/leads/:leadId/payment-link', requireAdmin, async (req, res) => {
     await handleAdminLeadPaymentLink(req, res, String(req.params.leadId || ''));
+  });
+
+  // =========================================================================
+  // ADMIN — ENVIO DE E-MAIL DE RESGATE / RETOMADA (1 CLIQUE POR LEAD)
+  // =========================================================================
+  app.post('/api/admin/leads/send-recovery-email', requireAdmin, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const memberName =
+        typeof body.memberName === 'string' && body.memberName.trim()
+          ? body.memberName.trim()
+          : 'Participante';
+      const mode = body.mode === 'paid_resume' ? 'paid_resume' : 'free_dropoff';
+      const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+      const stoppedStep = Number(body.stoppedStep) || 0;
+      const stoppedLabel =
+        typeof body.stoppedLabel === 'string' ? body.stoppedLabel.trim().slice(0, 90) : '';
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.status(400).json({ error: 'Este cadastro não possui um e-mail válido.' });
+        return;
+      }
+
+      const state = await loadStore();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const firstName = memberName.split(/\s+/)[0] || 'Olá';
+
+      if (mode === 'paid_resume') {
+        const draft = orderId ? state.drafts[orderId] : undefined;
+        const targetOrderId = draft?.orderId || orderId;
+        const forceOverride = Boolean(body.forceOverride);
+
+        if (!targetOrderId || !draft || draft.paymentStatus !== 'approved') {
+          res.status(400).json({ error: 'Trava ativada: pedido pago não encontrado ou ainda pendente.' });
+          return;
+        }
+        // Trava 1: Cliente já preencheu o questionário e já tem avaliação registrada
+        if (hasAssessmentSubmittedForDraft(state, draft)) {
+          res.status(409).json({
+            error:
+              'Trava ativada: este cliente já concluiu o questionário completo! Não é necessário enviar lembrete.'
+          });
+          return;
+        }
+        // Trava 2: Regra dos 30 minutos após confirmação do pagamento
+        const elapsedMin = getMinutesSincePaid(draft.paidAt || draft.updatedAt);
+        if (
+          elapsedMin !== null &&
+          elapsedMin < PAID_REMINDER_MIN_DELAY_MINUTES &&
+          !forceOverride
+        ) {
+          const remaining = PAID_REMINDER_MIN_DELAY_MINUTES - elapsedMin;
+          res.status(400).json({
+            error: `Trava de 30 minutos: pagamento confirmado há ${elapsedMin} min. Aguarde mais ${remaining} min antes de cobrar as respostas.`
+          });
+          return;
+        }
+        // Trava 3: Evita disparo duplicado acidental
+        if (draft.paidReminderSentAt && !forceOverride) {
+          res.status(409).json({
+            error:
+              'Trava de duplicidade: já foi enviado um lembrete para este pedido. Clique novamente apenas se realmente quiser reenviar.'
+          });
+          return;
+        }
+
+        const resumeUrl = buildPaidQuestionnaireUrl(baseUrl, targetOrderId);
+        const copy = buildPaidReminderCopy(firstName);
+        const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+          type: 'campaign',
+          subject: copy.subject,
+          headline: copy.headline,
+          eyebrow: `Pedido ${targetOrderId} confirmado`,
+          bodyText: copy.bodyText,
+          ctaLabel: copy.ctaLabel,
+          ctaUrl: resumeUrl,
+          audience: 'all',
+          testEmail: email
+        });
+        draft.paidReminderSentAt = new Date().toISOString();
+        draft.paidReminderChannel = 'email';
+        await saveStore(state);
+        res.json({
+          ok: true,
+          mode: blast.mode,
+          sentTo: email,
+          paidReminderSentAt: draft.paidReminderSentAt,
+          leads: buildSyncedLeads(state, baseUrl)
+        });
+        return;
+      }
+
+      const freeStepNote =
+        stoppedStep > 0
+          ? `Vimos que você começou sua avaliação nutricional gratuita (etapa ${stoppedStep}/14${stoppedLabel ? ` · ${stoppedLabel}` : ''}) e acabou precisando pausar.`
+          : 'Vimos que você iniciou sua avaliação nutricional gratuita no EmagreSLIM e ainda não liberou seu resultado.';
+
+      const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+        type: 'campaign',
+        subject: `${firstName}, termine sua avaliação grátis e baixe seu PDF + projeção`,
+        headline: 'Sua projeção de emagrecimento está a 1 minuto de distância',
+        eyebrow: 'Avaliação Nutricional Gratuita · EmagreSLIM',
+        bodyText: `Olá {{nome}},\n\n${freeStepNote}\n\nFinalize rapidinho para receber gratuitamente:\n• Sua estimativa calórica e meta ideal de água\n• Gráfico personalizado da sua projeção de perda de peso\n• PDF gratuito com a leitura do seu principal bloqueio metabólico`,
+        ctaLabel: 'Concluir minha Avaliação Grátis',
+        ctaUrl: '/',
+        audience: 'all',
+        testEmail: email
+      });
+      await saveStore(state);
+      res.json({ ok: true, mode: blast.mode, sentTo: email });
+    } catch (err) {
+      console.error('Admin lead recovery email error:', err);
+      res.status(500).json({ error: 'Erro ao disparar e-mail de retomada.' });
+    }
+  });
+
+  // =========================================================================
+  // ADMIN — REGISTRAR ENVIO DE WHATSAPP (TRAVA CONTRA DUPLICIDADE E ERRO DE ETAPA)
+  // =========================================================================
+  app.post('/api/admin/leads/mark-whatsapp-sent', requireAdmin, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const action = body.action === 'diet_delivery' ? 'diet_delivery' : 'paid_reminder';
+      const forceOverride = Boolean(body.forceOverride);
+      const state = await loadStore();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const nowIso = new Date().toISOString();
+
+      if (action === 'diet_delivery') {
+        const assessmentId = typeof body.assessmentId === 'string' ? body.assessmentId.trim() : '';
+        const asm = (state.assessments || []).find(a => a.id === assessmentId);
+        if (!asm) {
+          res.status(404).json({ error: 'Trava ativada: prontuário/dieta não encontrado.' });
+          return;
+        }
+        if (
+          asm.status !== 'completed' ||
+          asm.engineResult.prescriptionBlocked ||
+          !asm.engineResult.prescription
+        ) {
+          res.status(400).json({
+            error:
+              'Trava clínica ativada: esta dieta ainda aguarda aprovação na Fila Clínica e não pode ser enviada.'
+          });
+          return;
+        }
+        asm.dietWhatsappSentAt = nowIso;
+        await saveStore(state);
+        res.json({
+          ok: true,
+          dietWhatsappSentAt: nowIso,
+          leads: buildSyncedLeads(state, baseUrl),
+          assessments: state.assessments
+        });
+        return;
+      }
+
+      // action === 'paid_reminder'
+      const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+      const draft = orderId ? state.drafts[orderId] : undefined;
+      if (!draft || draft.paymentStatus !== 'approved') {
+        res.status(400).json({ error: 'Trava ativada: pedido pago não encontrado ou pendente.' });
+        return;
+      }
+      if (hasAssessmentSubmittedForDraft(state, draft)) {
+        res.status(409).json({
+          error:
+            'Trava ativada: este cliente já concluiu o questionário completo! Envie a dieta em vez do lembrete.'
+        });
+        return;
+      }
+      const elapsedMin = getMinutesSincePaid(draft.paidAt || draft.updatedAt);
+      if (
+        elapsedMin !== null &&
+        elapsedMin < PAID_REMINDER_MIN_DELAY_MINUTES &&
+        !forceOverride
+      ) {
+        const remaining = PAID_REMINDER_MIN_DELAY_MINUTES - elapsedMin;
+        res.status(400).json({
+          error: `Trava de 30 minutos: pagamento confirmado há ${elapsedMin} min. Aguarde mais ${remaining} min.`
+        });
+        return;
+      }
+
+      draft.paidReminderSentAt = nowIso;
+      draft.paidReminderChannel = 'whatsapp';
+      await saveStore(state);
+      res.json({
+        ok: true,
+        paidReminderSentAt: nowIso,
+        leads: buildSyncedLeads(state, baseUrl)
+      });
+    } catch (err) {
+      console.error('Mark WhatsApp sent error:', err);
+      res.status(500).json({ error: 'Erro ao registrar envio de WhatsApp.' });
+    }
+  });
+
+  // Endpoint seguro opcional para Vercel Cron disparar lembretes de 30 min mesmo sem admin logado
+  app.get('/api/cron/paid-reminders', async (req, res) => {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    if (cronSecret) {
+      const auth = String(req.headers.authorization || '');
+      if (auth !== `Bearer ${cronSecret}`) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
+    try {
+      const state = await loadStore();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const sentCount = await processDuePaidReminders(state, baseUrl);
+      if (sentCount > 0) {
+        await saveStore(state);
+      }
+      res.json({ ok: true, sentCount });
+    } catch (err) {
+      console.error('Cron paid-reminders error:', err);
+      res.status(500).json({ error: 'Erro ao processar lembretes de 30 minutos.' });
+    }
   });
 
   // =========================================================================
