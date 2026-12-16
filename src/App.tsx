@@ -758,7 +758,10 @@ export default function App() {
   );
 
   const pendingPaidLeads = useMemo(
-    () => leads.filter(l => l.paidQuestionnaireStatus === 'pending_questionnaire'),
+    () =>
+      leads.filter(
+        l => l.paidQuestionnaireStatus === 'pending_questionnaire' && !l.isManualGrant
+      ),
     [leads]
   );
 
@@ -1390,6 +1393,47 @@ export default function App() {
     });
   };
 
+  const handleResumeManualOrderFromCrm = async (lead: LeadRecord) => {
+    if (!lead.orderId) return;
+    let urlToken = '';
+    if (lead.resumePaidUrl) {
+      try {
+        urlToken = new URL(lead.resumePaidUrl).searchParams.get('resume_token') || '';
+      } catch {
+        urlToken = '';
+      }
+    }
+    setActiveTab('lead_journey');
+    await verifyOrderAndRoute(lead.orderId, {
+      urlResumeToken: urlToken,
+      silentIfPending: false
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleCancelManualGrant = async (lead: LeadRecord) => {
+    if (!adminToken || !lead.orderId) return;
+    try {
+      const res = await fetch('/api/admin/manual-grant/cancel', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({ orderId: lead.orderId })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Não foi possível cancelar esta liberação manual.', 'error');
+        return;
+      }
+      if (data.state) applyAdminState(data.state);
+      showToast(`Liberação manual (${lead.orderId}) cancelada! ${lead.memberName} voltou para Lead Grátis.`);
+    } catch {
+      showToast('Erro de conexão ao cancelar liberação manual.', 'error');
+    }
+  };
+
   const handleResetDemo = async () => {
     if (!adminToken) return;
     try {
@@ -1793,6 +1837,8 @@ export default function App() {
                 }}
                 onCreateManualClient={handleCreateManualClient}
                 onGrantLeadAccess={handleGrantLeadAccess}
+                onResumeManualOrder={handleResumeManualOrderFromCrm}
+                onCancelManualGrant={handleCancelManualGrant}
                 onRefreshAdminState={() => {
                   if (adminToken) void fetchAdminState(adminToken);
                 }}
