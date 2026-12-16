@@ -4254,6 +4254,38 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
     });
   });
 
+  app.post('/api/admin/assessments/:id/cancel-diet', requireAdmin, async (req, res) => {
+    const state = await loadStore();
+    const target = state.assessments.find(a => a.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Avaliação não encontrada.' });
+      return;
+    }
+
+    target.status = 'awaiting_review';
+    target.dietWhatsappSentAt = undefined;
+    target.editedByAdminAt = new Date().toISOString();
+    target.engineResult = {
+      ...target.engineResult,
+      eligibilityStatus: 'awaiting_review',
+      requiresReview: true,
+      prescriptionBlocked: true,
+      prescription: null,
+      blockedMessage:
+        'Dieta anterior cancelada pela equipe clínica para correção de respostas (ex.: alergias, intolerâncias ou preferências). Uma nova dieta será liberada assim que a revisão for salva.'
+    };
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      record: target,
+      state: {
+        ...state,
+        leads: buildSyncedLeads(state, resolvePublicBaseUrl(req))
+      }
+    });
+  });
+
   app.put('/api/admin/assessments/:id', requireAdmin, async (req, res) => {
     const state = await loadStore();
     const target = state.assessments.find(a => a.id === req.params.id);
@@ -4263,6 +4295,30 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
     }
 
     const body = req.body || {};
+    const validMealCount =
+      typeof body.preferredMealCount === 'number' &&
+      [3, 4, 5, 6].includes(Math.round(body.preferredMealCount))
+        ? (Math.round(body.preferredMealCount) as 3 | 4 | 5 | 6)
+        : undefined;
+    const validDietPref =
+      body.dietaryPreference === 'onivoro' ||
+      body.dietaryPreference === 'vegetariano' ||
+      body.dietaryPreference === 'vegano'
+        ? body.dietaryPreference
+        : undefined;
+    const validHungerPeak =
+      body.hungerPeakTime === 'manha' ||
+      body.hungerPeakTime === 'almoco' ||
+      body.hungerPeakTime === 'tarde_noite' ||
+      body.hungerPeakTime === 'madrugada_pos_turno'
+        ? body.hungerPeakTime
+        : undefined;
+    const validConditions = Array.isArray(body.healthConditions)
+      ? body.healthConditions
+          .filter((c: unknown): c is string => typeof c === 'string' && c.trim().length > 0)
+          .map((c: string) => c.trim())
+      : undefined;
+
     const nextInput: AssessmentInput = {
       ...target.input,
       ...(typeof body.memberName === 'string' && body.memberName.trim().length >= 2
@@ -4292,11 +4348,29 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
         : {}),
       ...(typeof body.medications === 'string' ? { medications: body.medications.trim() } : {}),
       ...(typeof body.allergies === 'string' ? { allergies: body.allergies.trim() } : {}),
+      ...(typeof body.intolerances === 'string' ? { intolerances: body.intolerances.trim() } : {}),
+      ...(validDietPref ? { dietaryPreference: validDietPref } : {}),
+      ...(validMealCount ? { preferredMealCount: validMealCount } : {}),
+      ...(validHungerPeak ? { hungerPeakTime: validHungerPeak } : {}),
+      ...(validConditions && validConditions.length > 0
+        ? { healthConditions: validConditions }
+        : {}),
+      ...(typeof body.pregnantOrBreastfeeding === 'boolean'
+        ? { pregnantOrBreastfeeding: body.pregnantOrBreastfeeding }
+        : {}),
+      ...(typeof body.bariatricHistory === 'boolean'
+        ? { bariatricHistory: body.bariatricHistory }
+        : {}),
+      ...(typeof body.fluidRestriction === 'boolean'
+        ? { fluidRestriction: body.fluidRestriction }
+        : {}),
+      ...(typeof body.hasFridge === 'boolean' ? { hasFridge: body.hasFridge } : {}),
+      ...(typeof body.hasMicrowave === 'boolean' ? { hasMicrowave: body.hasMicrowave } : {}),
+      ...(typeof body.budgetPriority === 'boolean' ? { budgetPriority: body.budgetPriority } : {}),
       ...(typeof body.keepFoods === 'string' ? { keepFoods: body.keepFoods.trim() } : {}),
       ...(typeof body.avoidFoods === 'string' ? { avoidFoods: body.avoidFoods.trim() } : {})
     };
 
-    const wasBlocked = target.status !== 'completed';
     const sanity = evaluateDataSanityLock({
       memberName: nextInput.memberName,
       whatsapp: nextInput.whatsapp,
@@ -4331,8 +4405,11 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
     target.engineResult = evaluation;
     target.unusualDataFlags = sanity.blocked ? sanity.reasons : undefined;
     target.editedByAdminAt = new Date().toISOString();
+    // Limpa marcação de WhatsApp anterior porque a dieta foi recalculada (nova versão pronta para enviar!)
+    target.dietWhatsappSentAt = undefined;
 
     const releaseIfEligible = body.releaseIfEligible !== false;
+    const resendPlanEmail = body.resendPlanEmail !== false;
     if (evaluation.emergencyRedirect) {
       target.status = 'emergency_redirect';
     } else if (evaluation.requiresReview || !releaseIfEligible) {
@@ -4341,8 +4418,8 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       target.status = 'completed';
     }
 
-    if (wasBlocked && target.status === 'completed') {
-      const baseUrl = resolvePublicBaseUrl(req);
+    const baseUrl = resolvePublicBaseUrl(req);
+    if (target.status === 'completed' && resendPlanEmail) {
       await enqueueIdempotentEmail(state, {
         idempotencyKey: `${target.id}:plan_delivered_after_edit:${Date.now()}`,
         recipientEmail: target.email,
@@ -4359,7 +4436,7 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       record: target,
       state: {
         ...state,
-        leads: buildSyncedLeads(state)
+        leads: buildSyncedLeads(state, baseUrl)
       }
     });
   });
