@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, ExternalLink, MessageCircle } from 'lucide-react';
 import { AdminBlogView } from './components/AdminBlogView';
 import { AdminCouponsAffiliatesView } from './components/AdminCouponsAffiliatesView';
+import { AdminDashboardView } from './components/AdminDashboardView';
 import { AdminLoginView } from './components/AdminLoginView';
 import { ArchitectureSpecsView } from './components/ArchitectureSpecsView';
 import { BlogPublicView } from './components/BlogPublicView';
@@ -186,7 +187,13 @@ export default function App() {
     typeof window !== 'undefined' ? sessionStorage.getItem(ADMIN_TOKEN_KEY) : null
   );
 
-  const [activeTab, setActiveTab] = useState<AppTab>('lead_journey');
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname.startsWith('/admin') &&
+    Boolean(sessionStorage.getItem(ADMIN_TOKEN_KEY))
+      ? 'dashboard'
+      : 'lead_journey'
+  );
   const [journeyStep, setJourneyStep] = useState<JourneyStep>('home_landing');
   const [freeMappingStep, setFreeMappingStep] = useState(1);
   const [paidBlock, setPaidBlock] = useState(1);
@@ -219,6 +226,8 @@ export default function App() {
   const [marketingCampaigns, setMarketingCampaigns] = useState<MarketingCampaignRecord[]>([]);
   const [unsubscribedEmails, setUnsubscribedEmails] = useState<string[]>([]);
   const [selectedReviewId, setSelectedReviewId] = useState<string>('ASM-2026-0142');
+  const [clinicalInitialTab, setClinicalInitialTab] = useState<'decision' | 'answers' | 'edit'>('decision');
+  const [clinicalInitialTabKey, setClinicalInitialTabKey] = useState(0);
   const [isLoadingState, setIsLoadingState] = useState(false);
   const [freeQuizSessionKey, setFreeQuizSessionKey] = useState(1);
   const [crmInitialFilter, setCrmInitialFilter] = useState<
@@ -1267,12 +1276,43 @@ export default function App() {
         setOwnEvaluation(data.record);
       }
       if (data.record?.status === 'completed') {
-        showToast('Cadastro corrigido, plano recalculado e liberado por e-mail!');
+        showToast('Cadastro corrigido, nova dieta gerada e atualizada com sucesso!');
       } else {
         showToast('Cadastro atualizado. O caso permanece na fila clínica para revisão.');
       }
     } catch {
       showToast('Erro de rede ao atualizar dados do cadastro.', 'error');
+    }
+  };
+
+  const handleCancelDiet = async (assessmentId: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(
+        `/api/admin/assessments/${encodeURIComponent(assessmentId)}/cancel-diet`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({})
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.error || 'Erro ao cancelar dieta atual.', 'error');
+        return;
+      }
+      if (data.state) applyAdminState(data.state);
+      if (ownEvaluation?.id === assessmentId && data.record) {
+        setOwnEvaluation(data.record);
+      }
+      showToast(
+        'Dieta anterior cancelada e bloqueada! Corrija os dados abaixo e clique em Gerar Nova Dieta.'
+      );
+    } catch {
+      showToast('Erro de rede ao cancelar a dieta atual.', 'error');
     }
   };
 
@@ -1532,7 +1572,7 @@ export default function App() {
             onLoginSuccess={token => {
               sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
               setAdminToken(token);
-              setActiveTab('nutritionist_panel');
+              setActiveTab('dashboard');
               fetchAdminState(token);
             }}
             onBackHome={() => navigateTo('/')}
@@ -1825,14 +1865,34 @@ export default function App() {
               />
             )}
 
+            {isAdminAuthenticated && activeTab === 'dashboard' && (
+              <AdminDashboardView
+                leads={leads}
+                assessments={assessments}
+                affiliates={affiliates}
+                commissions={commissions}
+                coupons={coupons}
+                payoutRequests={payoutRequests}
+                refundRequests={refundRequests}
+                onOpenCrmFilter={filter => {
+                  setCrmInitialFilter(filter);
+                  setActiveTab('leads_crm');
+                }}
+                onOpenClinicalQueue={() => setActiveTab('nutritionist_panel')}
+                onOpenAffiliates={() => setActiveTab('coupons_affiliates')}
+              />
+            )}
+
             {isAdminAuthenticated && activeTab === 'leads_crm' && (
               <LeadsCrmView
                 leads={leads}
                 assessments={assessments}
                 adminToken={adminToken || undefined}
                 initialFilter={crmInitialFilter}
-                onOpenAssessment={assessmentId => {
+                onOpenAssessment={(assessmentId, initialTab) => {
                   setSelectedReviewId(assessmentId);
+                  setClinicalInitialTab(initialTab || 'decision');
+                  setClinicalInitialTabKey(k => k + 1);
                   setActiveTab('nutritionist_panel');
                 }}
                 onCreateManualClient={handleCreateManualClient}
@@ -1851,9 +1911,12 @@ export default function App() {
                 selectedReviewId={selectedReviewId}
                 setSelectedReviewId={setSelectedReviewId}
                 nowTick={nowTick}
+                initialDetailTab={clinicalInitialTab}
+                initialDetailTabKey={clinicalInitialTabKey}
                 onSendClarification={handleSendClarification}
                 onApproveAndRelease={handleApproveAndRelease}
                 onUpdatePatientInput={handleUpdatePatientInput}
+                onCancelDiet={handleCancelDiet}
                 onDeleteAssessment={handleDeleteAssessment}
               />
             )}
