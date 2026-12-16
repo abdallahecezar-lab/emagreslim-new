@@ -2144,6 +2144,8 @@ function upsertLeadRecord(
     dietWhatsappSentAt?: string;
     assessmentId?: string;
     assessmentStatus?: AssessmentStatus;
+    isManualGrant?: boolean;
+    isCourtesy?: boolean;
     timestamp?: string;
     preserveTimestamp?: boolean;
   }
@@ -2230,6 +2232,8 @@ function upsertLeadRecord(
       dietWhatsappSentAt: incoming.dietWhatsappSentAt ?? prev.dietWhatsappSentAt,
       assessmentId: incoming.assessmentId ?? prev.assessmentId,
       assessmentStatus: incoming.assessmentStatus ?? prev.assessmentStatus,
+      isManualGrant: incoming.isManualGrant ?? prev.isManualGrant,
+      isCourtesy: incoming.isCourtesy ?? prev.isCourtesy,
       createdAt: nextCreatedAt,
       updatedAt: nextUpdatedAt
     };
@@ -2263,6 +2267,8 @@ function upsertLeadRecord(
     dietWhatsappSentAt: incoming.dietWhatsappSentAt,
     assessmentId: incoming.assessmentId,
     assessmentStatus: incoming.assessmentStatus,
+    isManualGrant: incoming.isManualGrant,
+    isCourtesy: incoming.isCourtesy,
     createdAt: fallbackNowIso,
     updatedAt: fallbackNowIso
   });
@@ -2291,12 +2297,24 @@ function getMinutesSincePaid(paidAtIso?: string): number | null {
   return Math.max(0, Math.floor((Date.now() - ms) / 60_000));
 }
 
-function buildPaidReminderCopy(firstName: string): {
+function buildPaidReminderCopy(
+  firstName: string,
+  isCourtesy = false
+): {
   subject: string;
   headline: string;
   bodyText: string;
   ctaLabel: string;
 } {
+  if (isCourtesy) {
+    return {
+      subject: `${firstName}, seu acesso especial ao Plano EmagreSLIM está liberado`,
+      headline: 'Seu acesso especial foi liberado! Falta só responder o questionário',
+      bodyText:
+        'Olá {{nome}}, liberamos o seu acesso especial ao Plano Alimentar EmagreSLIM! Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar individualizado.\n\nEmagreSLIM, você Slim.',
+      ctaLabel: 'Preencher Perguntas e Receber meu Plano'
+    };
+  }
   return {
     subject: `${firstName}, seu pagamento foi confirmado — preencha suas respostas EmagreSLIM`,
     headline: 'Pagamento confirmado! Falta só responder o questionário',
@@ -2314,6 +2332,8 @@ async function processDuePaidReminders(state: StoreState, baseUrl: string): Prom
   let sentCount = 0;
 
   for (const draft of Object.values(state.drafts || {})) {
+    // Trava 0: Nunca dispara e-mail automático de cobrança de respostas para liberações manuais / cortesias
+    if (draft.isManualGrant || draft.orderId.startsWith('ORD-MAN-')) continue;
     // Trava 1: Somente pedidos com pagamento efetivamente aprovado
     if (draft.paymentStatus !== 'approved') continue;
     // Trava 2: Nunca envia se já existe avaliação entregue para este pedido ou após este pagamento
@@ -2389,6 +2409,9 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
     const totalPaidSteps =
       draft.paidTotalSteps || (draft.formData?.journeyType === 'reassessment' ? 11 : 18);
 
+    const isManual = Boolean(draft.isManualGrant || draft.orderId.startsWith('ORD-MAN-'));
+    const isCourtesy = Boolean(isManual && (draft.totalAmountBrl ?? 0) === 0);
+
     upsertLeadRecord(merged, {
       memberName: draft.memberName,
       email: draft.email,
@@ -2415,6 +2438,8 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       paidAt: draft.paymentStatus === 'approved' ? draft.paidAt || draft.updatedAt : undefined,
       paidReminderSentAt: draft.paidReminderSentAt,
       paidReminderChannel: draft.paidReminderChannel,
+      isManualGrant: isManual,
+      isCourtesy,
       timestamp: draft.updatedAt,
       preserveTimestamp: true
     });
@@ -2422,6 +2447,8 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
 
   for (const asm of state.assessments || []) {
     const stage: LeadStage = asm.includeChaFit21D ? 'cliente_com_chafit' : 'cliente_pago';
+    const isManual = asm.orderId.startsWith('ORD-MAN-');
+    const isCourtesy = Boolean(isManual && (asm.totalAmountBrl ?? 0) === 0);
     upsertLeadRecord(merged, {
       memberName: asm.memberName,
       email: asm.email,
@@ -2439,6 +2466,8 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       assessmentId: asm.id,
       assessmentStatus: asm.status,
       dietWhatsappSentAt: asm.dietWhatsappSentAt,
+      isManualGrant: isManual || undefined,
+      isCourtesy: isCourtesy || undefined,
       timestamp: asm.submittedAt,
       preserveTimestamp: true
     });
@@ -2464,6 +2493,9 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       whatsapp: item.whatsapp
     });
     if (pendingDraft && !hasAssessmentSubmittedForDraft(state, pendingDraft)) {
+      const isManual = Boolean(
+        pendingDraft.isManualGrant || pendingDraft.orderId.startsWith('ORD-MAN-')
+      );
       item.orderId = pendingDraft.orderId;
       item.paidQuestionnaireStatus = 'pending_questionnaire';
       item.lastPaidStep = pendingDraft.currentPaidStep || 1;
@@ -2475,6 +2507,8 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
       item.paidAt = pendingDraft.paidAt || pendingDraft.updatedAt;
       item.paidReminderSentAt = pendingDraft.paidReminderSentAt;
       item.paidReminderChannel = pendingDraft.paidReminderChannel;
+      item.isManualGrant = isManual;
+      item.isCourtesy = Boolean(isManual && (pendingDraft.totalAmountBrl ?? 0) === 0);
       if (baseUrl) {
         item.resumePaidUrl = buildPaidQuestionnaireUrl(baseUrl, pendingDraft.orderId);
       }
@@ -6135,9 +6169,13 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
           });
           return;
         }
-        // Trava 2: Regra dos 30 minutos após confirmação do pagamento
+        const isManual = Boolean(draft.isManualGrant || draft.orderId.startsWith('ORD-MAN-'));
+        const isCourtesy = Boolean(isManual && (draft.totalAmountBrl ?? 0) === 0);
+
+        // Trava 2: Regra dos 30 minutos após confirmação do pagamento (apenas para compras automáticas)
         const elapsedMin = getMinutesSincePaid(draft.paidAt || draft.updatedAt);
         if (
+          !isManual &&
           elapsedMin !== null &&
           elapsedMin < PAID_REMINDER_MIN_DELAY_MINUTES &&
           !forceOverride
@@ -6158,12 +6196,14 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
         }
 
         const resumeUrl = buildPaidQuestionnaireUrl(baseUrl, targetOrderId);
-        const copy = buildPaidReminderCopy(firstName);
+        const copy = buildPaidReminderCopy(firstName, isCourtesy);
         const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
           type: 'campaign',
           subject: copy.subject,
           headline: copy.headline,
-          eyebrow: `Pedido ${targetOrderId} confirmado`,
+          eyebrow: isCourtesy
+            ? `Acesso especial liberado (${targetOrderId})`
+            : `Pedido ${targetOrderId} confirmado`,
           bodyText: copy.bodyText,
           ctaLabel: copy.ctaLabel,
           ctaUrl: resumeUrl,
@@ -6262,8 +6302,10 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
         });
         return;
       }
+      const isManual = Boolean(draft.isManualGrant || draft.orderId.startsWith('ORD-MAN-'));
       const elapsedMin = getMinutesSincePaid(draft.paidAt || draft.updatedAt);
       if (
+        !isManual &&
         elapsedMin !== null &&
         elapsedMin < PAID_REMINDER_MIN_DELAY_MINUTES &&
         !forceOverride
@@ -6286,6 +6328,73 @@ function buildSyncedLeads(state: StoreState, baseUrl?: string): LeadRecord[] {
     } catch (err) {
       console.error('Mark WhatsApp sent error:', err);
       res.status(500).json({ error: 'Erro ao registrar envio de WhatsApp.' });
+    }
+  });
+
+  // =========================================================================
+  // ADMIN — CANCELAR LIBERAÇÃO MANUAL / CORTESIA AINDA NÃO CONCLUÍDA
+  // =========================================================================
+  app.post('/api/admin/manual-grant/cancel', requireAdmin, async (req, res) => {
+    try {
+      const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
+      if (!orderId) {
+        res.status(400).json({ error: 'Informe o código da liberação manual (orderId).' });
+        return;
+      }
+      const state = await loadStore();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const draft = state.drafts?.[orderId];
+      if (!draft) {
+        res.status(404).json({ error: 'Liberação manual não encontrada.' });
+        return;
+      }
+      if (!draft.isManualGrant && !draft.orderId.startsWith('ORD-MAN-')) {
+        res.status(400).json({
+          error: 'Trava de segurança: apenas liberações manuais/cortesias podem ser canceladas por aqui.'
+        });
+        return;
+      }
+      if (hasAssessmentSubmittedForDraft(state, draft)) {
+        res.status(409).json({
+          error: 'Esta liberação já possui uma avaliação concluída e não pode ser cancelada.'
+        });
+        return;
+      }
+
+      const draftEmail = (draft.email || '').trim().toLowerCase();
+      delete state.drafts[orderId];
+
+      for (const lead of state.leads || []) {
+        const matchesOrder = lead.orderId === orderId;
+        const matchesEmail = draftEmail && lead.email.trim().toLowerCase() === draftEmail;
+        if (matchesOrder || (matchesEmail && lead.paidQuestionnaireStatus === 'pending_questionnaire')) {
+          lead.stage = lead.weightKg > 0 || lead.primaryBarrier ? 'lead_gratuito' : 'quiz_em_andamento';
+          delete lead.orderId;
+          delete lead.totalAmountBrl;
+          delete lead.paidQuestionnaireStatus;
+          delete lead.lastPaidStep;
+          delete lead.lastPaidStepLabel;
+          delete lead.paidTotalSteps;
+          delete lead.resumePaidUrl;
+          delete lead.paidAt;
+          delete lead.paidReminderSentAt;
+          delete lead.paidReminderChannel;
+          delete lead.isManualGrant;
+          delete lead.isCourtesy;
+        }
+      }
+
+      await saveStore(state);
+      res.json({
+        ok: true,
+        state: {
+          ...state,
+          leads: buildSyncedLeads(state, baseUrl)
+        }
+      });
+    } catch (err) {
+      console.error('Cancel manual grant error:', err);
+      res.status(500).json({ error: 'Erro ao cancelar liberação manual.' });
     }
   });
 
