@@ -27,6 +27,8 @@ import type {
   GtmAuditEvent,
   LeadRecord,
   LeadStage,
+  MarketingAudience,
+  MarketingCampaignRecord,
   PixKeyType,
   RefundRequestRecord
 } from '../shared/types.js';
@@ -922,6 +924,416 @@ async function sendRealEmail(params: {
   }
 }
 
+export function signUnsubscribeToken(email: string): string {
+  const norm = email.trim().toLowerCase();
+  return crypto
+    .createHmac('sha256', getTokenSecret())
+    .update(`newsletter-optout:${norm}`)
+    .digest('base64url');
+}
+
+export function verifyUnsubscribeToken(email: string, token: string): boolean {
+  const norm = email.trim().toLowerCase();
+  const cleanToken = String(token || '').trim();
+  if (!norm || !norm.includes('@') || !cleanToken) return false;
+  const expected = signUnsubscribeToken(norm);
+  if (cleanToken.length !== expected.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(cleanToken), Buffer.from(expected));
+  } catch {
+    return false;
+  }
+}
+
+function buildUnsubscribeUrl(baseUrl: string, email: string): string {
+  const norm = email.trim().toLowerCase();
+  const token = signUnsubscribeToken(norm);
+  return `${baseUrl}/api/newsletter/unsubscribe?email=${encodeURIComponent(norm)}&token=${encodeURIComponent(token)}`;
+}
+
+function buildResubscribeUrl(baseUrl: string, email: string): string {
+  const norm = email.trim().toLowerCase();
+  const token = signUnsubscribeToken(norm);
+  return `${baseUrl}/api/newsletter/resubscribe?email=${encodeURIComponent(norm)}&token=${encodeURIComponent(token)}`;
+}
+
+function sanitizeMarketingUrl(rawUrl: string | undefined, baseUrl: string): string | undefined {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('/')) {
+    return `${baseUrl}${trimmed}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function collectNewsletterRecipients(
+  state: StoreState,
+  audience: MarketingAudience
+): {
+  recipients: Array<{ email: string; memberName: string; isPaid: boolean }>;
+  skippedUnsubscribedCount: number;
+} {
+  const unsubSet = new Set(
+    (state.unsubscribedEmails || []).map(e => String(e || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const byEmail = new Map<string, { email: string; memberName: string; isPaid: boolean }>();
+
+  const register = (rawEmail: unknown, rawName: unknown, isPaid: boolean) => {
+    const email = String(rawEmail || '').trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return;
+    const prev = byEmail.get(email);
+    const name = String(rawName || '').trim() || prev?.memberName || 'Participante';
+    byEmail.set(email, {
+      email,
+      memberName: name,
+      isPaid: Boolean(prev?.isPaid || isPaid)
+    });
+  };
+
+  for (const lead of state.leads || []) {
+    const isPaid = lead.stage === 'cliente_pago' || lead.stage === 'cliente_com_chafit';
+    register(lead.email, lead.memberName, isPaid);
+  }
+  for (const draft of Object.values(state.drafts || {})) {
+    register(draft.email, draft.memberName, draft.paymentStatus === 'approved');
+  }
+  for (const asm of state.assessments || []) {
+    register(asm.email, asm.memberName, true);
+  }
+  for (const eml of state.emailOutbox || []) {
+    if (eml.templateKey === 'free_mapping_summary') {
+      register(eml.recipientEmail, eml.memberName, false);
+    }
+  }
+
+  const recipients: Array<{ email: string; memberName: string; isPaid: boolean }> = [];
+  let skippedUnsubscribedCount = 0;
+
+  for (const contact of byEmail.values()) {
+    if (audience === 'leads_only' && contact.isPaid) continue;
+    if (audience === 'paid_only' && !contact.isPaid) continue;
+    if (unsubSet.has(contact.email)) {
+      skippedUnsubscribedCount += 1;
+      continue;
+    }
+    recipients.push(contact);
+  }
+
+  return { recipients, skippedUnsubscribedCount };
+}
+
+function buildBrandedMarketingEmailHtml(params: {
+  memberName: string;
+  headline: string;
+  eyebrow?: string;
+  bodyText: string;
+  coverImageUrl?: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  unsubscribeUrl: string;
+}): string {
+  const firstName = params.memberName.trim().split(/\s+/)[0] || 'tudo bem';
+  const personalizedBody = params.bodyText
+    .replace(/\{\{\s*nome\s*\}\}/gi, firstName)
+    .replace(/\{\{\s*memberName\s*\}\}/gi, params.memberName.trim() || firstName);
+  const paragraphs = personalizedBody
+    .split(/\n{2,}/)
+    .map(p => p.trim())
+    .filter(Boolean);
+
+  const paragraphsHtml = paragraphs
+    .map(
+      p =>
+        `<p style="font-size: 14.5px; line-height: 1.65; color: #44403c; margin: 0 0 14px 0;">${escapeHtml(
+          p
+        ).replace(/\n/g, '<br />')}</p>`
+    )
+    .join('');
+
+  const safeCover =
+    params.coverImageUrl && /^https?:\/\//i.test(params.coverImageUrl)
+      ? params.coverImageUrl
+      : undefined;
+
+  const coverHtml = safeCover
+    ? `<div style="margin: 0 0 18px 0; border-radius: 10px; overflow: hidden; border: 1px solid #e7e5e4;"><img src="${escapeHtml(
+        safeCover
+      )}" alt="${escapeHtml(params.headline)}" style="width: 100%; max-height: 280px; object-fit: cover; display: block;" /></div>`
+    : '';
+
+  const ctaHtml =
+    params.ctaLabel && params.ctaUrl
+      ? `<div style="margin: 22px 0 6px 0;"><a href="${escapeHtml(
+          params.ctaUrl
+        )}" style="display: inline-block; background: #03422A; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 12px 24px; border-radius: 10px;">${escapeHtml(
+          params.ctaLabel
+        )}</a></div>`
+      : '';
+
+  return `
+    <div style="font-family: Arial, sans-serif; color: #1c1917; max-width: 640px; margin: 0 auto; padding: 20px; background: #F9F8F4;">
+      <div style="background: #ffffff; border: 1px solid #e7e5e4; border-radius: 14px; padding: 28px;">
+        <div style="border-bottom: 2px solid #73AF04; padding-bottom: 12px; margin-bottom: 18px;">
+          <p style="font-size: 15px; font-weight: bold; color: #03422A; margin: 0;">EMAGRE<span style="color: #73AF04;">SLIM</span></p>
+          ${
+            params.eyebrow
+              ? `<p style="font-size: 11px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.06em; color: #57534e; margin: 4px 0 0 0;">${escapeHtml(
+                  params.eyebrow
+                )}</p>`
+              : ''
+          }
+        </div>
+        ${coverHtml}
+        <h1 style="font-size: 21px; line-height: 1.3; margin: 0 0 14px 0; color: #03422A;">${escapeHtml(
+          params.headline
+        )}</h1>
+        ${paragraphsHtml}
+        ${ctaHtml}
+        <div style="border-top: 1px solid #e7e5e4; margin-top: 24px; padding-top: 14px; font-size: 11.5px; color: #78716c; line-height: 1.55;">
+          <p style="margin: 0 0 6px 0;">
+            Você recebeu este e-mail porque realizou uma avaliação ou cadastro na plataforma EmagreSLIM.
+          </p>
+          <p style="margin: 0;">
+            Não deseja mais receber nossos conteúdos e novidades?
+            <a href="${escapeHtml(
+              params.unsubscribeUrl
+            )}" style="color: #03422A; font-weight: bold; text-decoration: underline;">Cancelar recebimento</a>
+          </p>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function sendBrandedNewsletterBatch(
+  state: StoreState,
+  baseUrl: string,
+  params: {
+    type: 'campaign' | 'blog_post';
+    subject: string;
+    headline: string;
+    eyebrow?: string;
+    bodyText: string;
+    coverImageUrl?: string;
+    ctaLabel?: string;
+    ctaUrl?: string;
+    audience: MarketingAudience;
+    blogPostId?: string;
+    blogSlug?: string;
+    testEmail?: string;
+  }
+): Promise<{
+  sentCount: number;
+  failedCount: number;
+  skippedUnsubscribedCount: number;
+  mode: 'smtp' | 'resend' | 'simulated_no_provider';
+  campaign?: MarketingCampaignRecord;
+  errorDetail?: string;
+}> {
+  const safeCtaUrl = sanitizeMarketingUrl(params.ctaUrl, baseUrl);
+
+  const isTest = Boolean(params.testEmail && params.testEmail.includes('@'));
+  let recipients: Array<{ email: string; memberName: string }>;
+  let skippedUnsubscribedCount = 0;
+
+  if (isTest && params.testEmail) {
+    recipients = [{ email: params.testEmail.trim().toLowerCase(), memberName: 'Equipe EmagreSLIM' }];
+  } else {
+    const collected = collectNewsletterRecipients(state, params.audience);
+    recipients = collected.recipients;
+    skippedUnsubscribedCount = collected.skippedUnsubscribedCount;
+  }
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let lastError: string | undefined;
+  const smtp = getSmtpConfig();
+  const resendKey = process.env.RESEND_API_KEY?.trim();
+  const mode: 'smtp' | 'resend' | 'simulated_no_provider' = smtp.configured
+    ? 'smtp'
+    : resendKey
+      ? 'resend'
+      : 'simulated_no_provider';
+
+  if (recipients.length > 0) {
+    if (mode === 'smtp') {
+      const transporter = nodemailer.createTransport({
+        host: smtp.host,
+        port: smtp.port,
+        secure: smtp.port === 465,
+        pool: true,
+        maxConnections: 2,
+        maxMessages: 50,
+        auth: { user: smtp.user, pass: smtp.pass },
+        connectionTimeout: 7000,
+        greetingTimeout: 7000,
+        socketTimeout: 10000
+      });
+      try {
+        for (const r of recipients) {
+          const unsubUrl = buildUnsubscribeUrl(baseUrl, r.email);
+          const firstName = r.memberName.trim().split(/\s+/)[0] || 'tudo bem';
+          const personalizedSubject = params.subject
+            .replace(/\{\{\s*nome\s*\}\}/gi, firstName)
+            .replace(/\{\{\s*memberName\s*\}\}/gi, r.memberName);
+          const html = buildBrandedMarketingEmailHtml({
+            memberName: r.memberName,
+            headline: params.headline.replace(/\{\{\s*nome\s*\}\}/gi, firstName),
+            eyebrow: params.eyebrow,
+            bodyText: params.bodyText,
+            coverImageUrl: params.coverImageUrl,
+            ctaLabel: params.ctaLabel,
+            ctaUrl: safeCtaUrl,
+            unsubscribeUrl: unsubUrl
+          });
+          try {
+            await transporter.sendMail({
+              from: smtp.from,
+              to: r.email,
+              replyTo: smtp.user,
+              subject: personalizedSubject,
+              html,
+              headers: {
+                'List-Unsubscribe': `<${unsubUrl}>`
+              }
+            });
+            sentCount += 1;
+          } catch (err) {
+            failedCount += 1;
+            lastError = err instanceof Error ? err.message.slice(0, 140) : 'Erro SMTP no envio';
+            console.error('Newsletter SMTP send error:', r.email, lastError);
+          }
+        }
+      } finally {
+        transporter.close();
+      }
+    } else if (mode === 'resend' && resendKey) {
+      const from = process.env.RESEND_FROM_EMAIL?.trim() || 'EmagreSLIM <onboarding@resend.dev>';
+      for (const r of recipients) {
+        const unsubUrl = buildUnsubscribeUrl(baseUrl, r.email);
+        const firstName = r.memberName.trim().split(/\s+/)[0] || 'tudo bem';
+        const personalizedSubject = params.subject
+          .replace(/\{\{\s*nome\s*\}\}/gi, firstName)
+          .replace(/\{\{\s*memberName\s*\}\}/gi, r.memberName);
+        const html = buildBrandedMarketingEmailHtml({
+          memberName: r.memberName,
+          headline: params.headline.replace(/\{\{\s*nome\s*\}\}/gi, firstName),
+          eyebrow: params.eyebrow,
+          bodyText: params.bodyText,
+          coverImageUrl: params.coverImageUrl,
+          ctaLabel: params.ctaLabel,
+          ctaUrl: safeCtaUrl,
+          unsubscribeUrl: unsubUrl
+        });
+        try {
+          const res = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              from,
+              to: [r.email],
+              subject: personalizedSubject,
+              html,
+              headers: {
+                'List-Unsubscribe': `<${unsubUrl}>`
+              }
+            })
+          });
+          if (res.ok) {
+            sentCount += 1;
+          } else {
+            failedCount += 1;
+            lastError = `Resend HTTP ${res.status}`;
+          }
+        } catch (err) {
+          failedCount += 1;
+          lastError = err instanceof Error ? err.message.slice(0, 140) : 'Erro Resend';
+        }
+      }
+    } else {
+      sentCount = recipients.length;
+    }
+  }
+
+  let campaign: MarketingCampaignRecord | undefined;
+  if (!isTest) {
+    if (!state.marketingCampaigns) state.marketingCampaigns = [];
+    campaign = {
+      id: `CMP-${Date.now()}`,
+      type: params.type,
+      subject: params.subject,
+      bodyText: params.bodyText.slice(0, 600),
+      ctaLabel: params.ctaLabel,
+      ctaUrl: safeCtaUrl,
+      audience: params.audience,
+      blogPostId: params.blogPostId,
+      blogSlug: params.blogSlug,
+      sentCount,
+      failedCount,
+      skippedUnsubscribedCount,
+      createdAt: new Date().toISOString()
+    };
+    state.marketingCampaigns.unshift(campaign);
+    state.marketingCampaigns = state.marketingCampaigns.slice(0, 80);
+  }
+
+  return {
+    sentCount,
+    failedCount,
+    skippedUnsubscribedCount,
+    mode,
+    campaign,
+    errorDetail: lastError
+  };
+}
+
+function renderNewsletterPreferencePageHtml(params: {
+  title: string;
+  message: string;
+  actionLabel?: string;
+  actionUrl?: string;
+  baseUrl: string;
+}): string {
+  const actionHtml =
+    params.actionLabel && params.actionUrl
+      ? `<p style="margin: 22px 0 0 0;"><a href="${escapeHtml(
+          params.actionUrl
+        )}" style="display:inline-block;padding:11px 20px;border-radius:10px;background:#03422A;color:#ffffff;text-decoration:none;font-weight:600;font-size:13px;">${escapeHtml(
+          params.actionLabel
+        )}</a></p>`
+      : '';
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(params.title)} · EmagreSLIM</title>
+</head>
+<body style="margin:0;padding:32px 16px;background:#F9F8F4;font-family:system-ui,-apple-system,sans-serif;color:#1c1917;">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e7e5e4;border-radius:16px;padding:32px;text-align:center;">
+    <p style="font-size:16px;font-weight:800;color:#03422A;margin:0 0 12px 0;">EMAGRE<span style="color:#73AF04;">SLIM</span></p>
+    <h1 style="font-size:21px;margin:0 0 12px 0;color:#1c1917;">${escapeHtml(params.title)}</h1>
+    <p style="font-size:14px;line-height:1.6;color:#57534e;margin:0;">${escapeHtml(params.message)}</p>
+    ${actionHtml}
+    <p style="margin:24px 0 0 0;font-size:12px;">
+      <a href="${escapeHtml(params.baseUrl)}/" style="color:#03422A;text-decoration:underline;">Voltar para a plataforma EmagreSLIM</a>
+    </p>
+  </div>
+</body>
+</html>`;
+}
+
 async function enqueueIdempotentEmail(
   state: StoreState,
   params: {
@@ -1492,6 +1904,13 @@ const STAGE_PRIORITY: Record<LeadStage, number> = {
   cliente_com_chafit: 4
 };
 
+function normalizeBrPhoneTail(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length < 10) return '';
+  const withoutCountry = digits.length >= 12 && digits.startsWith('55') ? digits.slice(2) : digits;
+  return withoutCountry.slice(-11);
+}
+
 function upsertLeadRecord(
   list: LeadRecord[],
   incoming: {
@@ -1512,8 +1931,15 @@ function upsertLeadRecord(
 ): void {
   const emailNorm = incoming.email.trim().toLowerCase();
   if (!emailNorm || !emailNorm.includes('@')) return;
+  const incomingPhoneTail = normalizeBrPhoneTail(incoming.whatsapp);
   const nowIso = incoming.timestamp || new Date().toISOString();
-  const idx = list.findIndex(item => item.email.trim().toLowerCase() === emailNorm);
+  let idx = list.findIndex(item => item.email.trim().toLowerCase() === emailNorm);
+  if (idx === -1 && incomingPhoneTail) {
+    idx = list.findIndex(item => {
+      const existingTail = normalizeBrPhoneTail(item.whatsapp);
+      return Boolean(existingTail && existingTail === incomingPhoneTail);
+    });
+  }
 
   if (idx >= 0) {
     const prev = list[idx];
@@ -1521,6 +1947,7 @@ function upsertLeadRecord(
       STAGE_PRIORITY[incoming.stage] >= STAGE_PRIORITY[prev.stage] ? incoming.stage : prev.stage;
     list[idx] = {
       ...prev,
+      email: prev.email || incoming.email.trim(),
       memberName: incoming.memberName?.trim() || prev.memberName,
       whatsapp: incoming.whatsapp?.trim() || prev.whatsapp,
       sex: incoming.sex || prev.sex,
@@ -1704,41 +2131,118 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         ? req.body.exerciseMinutesPerWeek
         : 90;
 
-    await enqueueIdempotentEmail(state, {
-      idempotencyKey: `free_map:${data.email}:${Date.now()}`,
-      recipientEmail: data.email,
-      memberName: data.memberName,
-      templateKey: 'free_mapping_summary',
-      extraHtml: buildFreeMappingEmailHtml({
-        weightKg: data.weightKg,
-        targetWeightKg: data.targetWeightKg ?? data.weightKg,
-        age: data.age,
-        heightCm: data.heightCm,
-        sex: data.sex,
-        waterIntakeLiters,
-        exerciseMinutesPerWeek,
-        baseUrl
-      })
-    });
+    const isReturningConfirmation = req.body?.returningConfirmation === true;
 
-    const metaCtx = extractMetaTrackingFromBody(req);
-    await sendMetaCapiEvent(state, {
-      eventName: 'Lead',
-      eventId: metaCtx.metaEventId || `lead_${Date.now()}`,
-      email: data.email,
-      phone: data.whatsapp,
-      memberName: data.memberName,
-      fbp: metaCtx.fbp,
-      fbc: metaCtx.fbc,
-      clientIp: metaCtx.clientIp,
-      clientUserAgent: metaCtx.clientUserAgent,
-      eventSourceUrl: metaCtx.eventSourceUrl || `${baseUrl}/`,
-      contentName: 'Avaliacao Gratuita EmagreSLIM',
-      contentIds: ['emagreslim-avaliacao-gratuita']
-    });
+    if (!isReturningConfirmation) {
+      await enqueueIdempotentEmail(state, {
+        idempotencyKey: `free_map:${data.email}:${Date.now()}`,
+        recipientEmail: data.email,
+        memberName: data.memberName,
+        templateKey: 'free_mapping_summary',
+        extraHtml: buildFreeMappingEmailHtml({
+          weightKg: data.weightKg,
+          targetWeightKg: data.targetWeightKg ?? data.weightKg,
+          age: data.age,
+          heightCm: data.heightCm,
+          sex: data.sex,
+          waterIntakeLiters,
+          exerciseMinutesPerWeek,
+          baseUrl
+        })
+      });
+
+      const metaCtx = extractMetaTrackingFromBody(req);
+      await sendMetaCapiEvent(state, {
+        eventName: 'Lead',
+        eventId: metaCtx.metaEventId || `lead_${Date.now()}`,
+        email: data.email,
+        phone: data.whatsapp,
+        memberName: data.memberName,
+        fbp: metaCtx.fbp,
+        fbc: metaCtx.fbc,
+        clientIp: metaCtx.clientIp,
+        clientUserAgent: metaCtx.clientUserAgent,
+        eventSourceUrl: metaCtx.eventSourceUrl || `${baseUrl}/`,
+        contentName: 'Avaliacao Gratuita EmagreSLIM',
+        contentIds: ['emagreslim-avaliacao-gratuita']
+      });
+    }
 
     await saveStore(state);
-    res.json({ ok: true });
+    res.json({ ok: true, returningConfirmation: isReturningConfirmation });
+  });
+
+  // =========================================================================
+  // BUSCA DE PERFIL JÁ CADASTRADO (E-MAIL OU CELULAR) PARA EVITAR DUPLICATAS
+  // =========================================================================
+  app.post('/api/free-mapping/lookup', async (req, res) => {
+    const mode = req.body?.mode === 'phone' ? 'phone' : 'email';
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+
+    if (mode === 'email') {
+      if (!query || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(query)) {
+        res.status(400).json({ error: 'Informe um e-mail válido para localizar seu cadastro.' });
+        return;
+      }
+    } else {
+      const phoneTail = normalizeBrPhoneTail(query);
+      if (!phoneTail || phoneTail.length < 10) {
+        res.status(400).json({ error: 'Informe seu celular/WhatsApp com DDD (mínimo 10 dígitos).' });
+        return;
+      }
+    }
+
+    const state = await loadStore();
+    const syncedLeads = buildSyncedLeads(state);
+    let matched: LeadRecord | undefined;
+
+    if (mode === 'email') {
+      const emailNorm = query.toLowerCase();
+      matched = syncedLeads.find(l => l.email.trim().toLowerCase() === emailNorm);
+    } else {
+      const targetTail = normalizeBrPhoneTail(query);
+      matched = syncedLeads.find(l => {
+        const candidateTail = normalizeBrPhoneTail(l.whatsapp);
+        return Boolean(candidateTail && (candidateTail === targetTail || candidateTail.slice(-10) === targetTail.slice(-10)));
+      });
+    }
+
+    if (!matched) {
+      res.json({ found: false });
+      return;
+    }
+
+    const matchedEmailNorm = matched.email.trim().toLowerCase();
+    const latestAsm = (state.assessments || []).find(
+      a => a.email.trim().toLowerCase() === matchedEmailNorm
+    );
+    const hasPaidPlan =
+      Boolean(latestAsm) ||
+      matched.stage === 'cliente_pago' ||
+      matched.stage === 'cliente_com_chafit';
+
+    res.json({
+      found: true,
+      profile: {
+        memberName: matched.memberName,
+        email: matched.email,
+        whatsapp: matched.whatsapp,
+        sex: matched.sex === 'masculino' ? 'masculino' : 'feminino',
+        age: matched.age > 0 ? matched.age : latestAsm?.input?.age || 34,
+        heightCm: matched.heightCm > 0 ? matched.heightCm : latestAsm?.input?.heightCm || 165,
+        weightKg: matched.weightKg > 0 ? matched.weightKg : latestAsm?.input?.weightKg || 75,
+        targetWeightKg:
+          matched.targetWeightKg > 0
+            ? matched.targetWeightKg
+            : latestAsm?.input?.targetWeightKg || 68,
+        primaryBarrier:
+          matched.primaryBarrier || latestAsm?.input?.freePrimaryBarrier || 'fome_noturna_tarde',
+        waterIntakeLiters: latestAsm?.input?.waterIntakeLiters ?? 1.5,
+        exerciseMinutesPerWeek: latestAsm?.input?.exerciseMinutesPerWeek ?? 90,
+        hasPaidPlan,
+        updatedAt: matched.updatedAt
+      }
+    });
   });
 
   app.post('/api/unusual-data-contact', async (req, res) => {
@@ -1855,7 +2359,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
           orderId,
           email,
           memberName,
-          emailConfirmed: false,
+          emailConfirmed: Boolean(formData?.emailConfirmed),
           paymentStatus: 'pending',
           includeChaFit21D,
           totalAmountBrl,
@@ -1927,7 +2431,7 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       orderId,
       email,
       memberName,
-      emailConfirmed: false,
+      emailConfirmed: Boolean(formData?.emailConfirmed),
       paymentStatus: 'approved',
       includeChaFit21D,
       totalAmountBrl,
@@ -2681,18 +3185,26 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     const state = await loadStore();
     if (orderId) {
       const prev = state.drafts[orderId];
-      state.drafts[orderId] = {
-        ...prev,
-        orderId,
-        email,
-        memberName: prev?.memberName || 'Membro',
-        emailConfirmed: true,
-        paymentStatus: prev?.paymentStatus || 'approved',
-        includeChaFit21D: prev?.includeChaFit21D ?? false,
-        totalAmountBrl: prev?.totalAmountBrl ?? PLAN_PRICE_BRL,
-        upsellPaymentStatus: prev?.upsellPaymentStatus ?? 'none',
-        updatedAt: new Date().toISOString()
-      };
+      if (prev) {
+        state.drafts[orderId] = {
+          ...prev,
+          email,
+          emailConfirmed: true,
+          updatedAt: new Date().toISOString()
+        };
+      } else if (!process.env.MERCADOPAGO_ACCESS_TOKEN?.trim()) {
+        state.drafts[orderId] = {
+          orderId,
+          email,
+          memberName: 'Membro',
+          emailConfirmed: true,
+          paymentStatus: 'pending',
+          includeChaFit21D: false,
+          totalAmountBrl: PLAN_PRICE_BRL,
+          upsellPaymentStatus: 'none',
+          updatedAt: new Date().toISOString()
+        };
+      }
     }
     await saveStore(state);
     res.json({ ok: true, emailConfirmed: true });
@@ -2709,10 +3221,18 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
   });
 
   app.post('/api/assessments/submit', async (req, res) => {
+    const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
+    const rawOrderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim() : '';
     const orderId =
-      typeof req.body?.orderId === 'string'
-        ? req.body.orderId
-        : `ORD-2026-${Math.floor(1000 + Math.random() * 8999)}`;
+      rawOrderId || (mpToken ? '' : `ORD-2026-${Math.floor(1000 + Math.random() * 8999)}`);
+
+    if (!orderId) {
+      res.status(402).json({
+        error: 'Pedido de pagamento não identificado. Finalize o pagamento antes de enviar a avaliação.'
+      });
+      return;
+    }
+
     const parsed = PaidAssessmentInputSchema.safeParse(req.body?.input);
     if (!parsed.success) {
       res.status(400).json({
@@ -2735,12 +3255,31 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     });
 
     const state = await loadStore();
-    const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
-    if (mpToken && state.drafts[orderId] && state.drafts[orderId].paymentStatus !== 'approved') {
-      res.status(402).json({
-        error: 'Pagamento deste pedido ainda não foi confirmado pelo Mercado Pago.'
+
+    // Idempotência: 1 pedido pago = exatamente 1 avaliação (evita duplicatas em clique duplo ou reuso de orderId)
+    const existingForOrder = state.assessments.find(a => a.orderId === orderId);
+    if (existingForOrder) {
+      const submittedMs = Date.parse(existingForOrder.submittedAt);
+      const isRecentDoubleClick = Number.isFinite(submittedMs) && Date.now() - submittedMs < 90_000;
+      if (isRecentDoubleClick) {
+        res.json({ record: existingForOrder, alreadySubmitted: true });
+        return;
+      }
+      res.status(409).json({
+        error: 'Este pedido já foi utilizado para gerar uma avaliação. Para uma nova avaliação, inicie um novo pedido.'
       });
       return;
+    }
+
+    // Em produção (Mercado Pago ativo), exige rascunho existente com pagamento aprovado
+    if (mpToken) {
+      const draft = state.drafts[orderId];
+      if (!draft || draft.paymentStatus !== 'approved') {
+        res.status(402).json({
+          error: 'Pagamento deste pedido ainda não foi confirmado pelo Mercado Pago.'
+        });
+        return;
+      }
     }
 
     const evaluation = runEmagreSlimEngineV06(input);
@@ -2832,6 +3371,32 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
 
     await saveStore(state);
     res.json({ record, unusualDataRetained: sanity.blocked });
+  });
+
+  app.delete('/api/admin/assessments/:id', requireAdmin, async (req, res) => {
+    const state = await loadStore();
+    const targetIdx = state.assessments.findIndex(a => a.id === req.params.id);
+    if (targetIdx === -1) {
+      res.status(404).json({ error: 'Avaliação não encontrada.' });
+      return;
+    }
+
+    const [removed] = state.assessments.splice(targetIdx, 1);
+
+    // Reordena a numeração (#1, #2...) das avaliações restantes do mesmo e-mail em ordem cronológica
+    const sameEmailRemaining = state.assessments
+      .filter(a => a.email.trim().toLowerCase() === removed.email.trim().toLowerCase())
+      .sort((a, b) => Date.parse(a.submittedAt) - Date.parse(b.submittedAt));
+    sameEmailRemaining.forEach((item, idx) => {
+      item.assessmentNumber = idx + 1;
+    });
+
+    await saveStore(state);
+    res.json({
+      ok: true,
+      removedId: removed.id,
+      state: { ...state, leads: buildSyncedLeads(state) }
+    });
   });
 
   app.put('/api/admin/assessments/:id', requireAdmin, async (req, res) => {
@@ -3786,8 +4351,42 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
         updatedAt: nowIso
       };
       state.blogPosts[idx] = updated;
+
+      let newsletterSummary:
+        | { sentCount: number; failedCount: number; skippedUnsubscribedCount: number; mode: string }
+        | undefined;
+      if (status === 'published' && req.body?.sendToSubscribers === true) {
+        const baseUrl = resolvePublicBaseUrl(req);
+        const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+          type: 'blog_post',
+          subject: `Novo no Blog EmagreSLIM: ${updated.title}`,
+          headline: updated.title,
+          eyebrow: `Blog EmagreSLIM · ${updated.category}`,
+          bodyText: `Olá {{nome}},\n\nAcabamos de publicar um novo conteúdo prático no Blog EmagreSLIM para ajudar na sua rotina:\n\n${updated.excerpt}`,
+          coverImageUrl: updated.coverImageUrl,
+          ctaLabel: 'Ler artigo completo no Blog',
+          ctaUrl: `/blog/${encodeURIComponent(updated.slug)}`,
+          audience: 'all',
+          blogPostId: updated.id,
+          blogSlug: updated.slug
+        });
+        updated.newsletterSentAt = new Date().toISOString();
+        newsletterSummary = {
+          sentCount: blast.sentCount,
+          failedCount: blast.failedCount,
+          skippedUnsubscribedCount: blast.skippedUnsubscribedCount,
+          mode: blast.mode
+        };
+      }
+
       await saveStore(state);
-      res.json({ ok: true, post: updated, blogPosts: state.blogPosts });
+      res.json({
+        ok: true,
+        post: updated,
+        blogPosts: state.blogPosts,
+        marketingCampaigns: state.marketingCampaigns || [],
+        newsletterSummary
+      });
       return;
     }
 
@@ -3810,8 +4409,90 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       updatedAt: nowIso
     };
     state.blogPosts.unshift(created);
+
+    let newsletterSummary:
+      | { sentCount: number; failedCount: number; skippedUnsubscribedCount: number; mode: string }
+      | undefined;
+    if (status === 'published' && req.body?.sendToSubscribers === true) {
+      const baseUrl = resolvePublicBaseUrl(req);
+      const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+        type: 'blog_post',
+        subject: `Novo no Blog EmagreSLIM: ${created.title}`,
+        headline: created.title,
+        eyebrow: `Blog EmagreSLIM · ${created.category}`,
+        bodyText: `Olá {{nome}},\n\nAcabamos de publicar um novo artigo no Blog EmagreSLIM para te apoiar no emagrecimento saudável:\n\n${created.excerpt}`,
+        coverImageUrl: created.coverImageUrl,
+        ctaLabel: 'Ler artigo completo no Blog',
+        ctaUrl: `/blog/${encodeURIComponent(created.slug)}`,
+        audience: 'all',
+        blogPostId: created.id,
+        blogSlug: created.slug
+      });
+      created.newsletterSentAt = new Date().toISOString();
+      newsletterSummary = {
+        sentCount: blast.sentCount,
+        failedCount: blast.failedCount,
+        skippedUnsubscribedCount: blast.skippedUnsubscribedCount,
+        mode: blast.mode
+      };
+    }
+
     await saveStore(state);
-    res.json({ ok: true, post: created, blogPosts: state.blogPosts });
+    res.json({
+      ok: true,
+      post: created,
+      blogPosts: state.blogPosts,
+      marketingCampaigns: state.marketingCampaigns || [],
+      newsletterSummary
+    });
+  });
+
+  app.post('/api/admin/blog/:id/notify', requireAdmin, async (req, res) => {
+    try {
+      const postId = String(req.params.id || '').trim();
+      const state = await loadStore();
+      const post = (state.blogPosts || []).find(p => p.id === postId);
+      if (!post) {
+        res.status(404).json({ error: 'Artigo não encontrado.' });
+        return;
+      }
+      if (post.status !== 'published') {
+        res.status(400).json({ error: 'Publique o artigo antes de disparar por e-mail.' });
+        return;
+      }
+      const audienceRaw = String(req.body?.audience || 'all');
+      const audience: MarketingAudience =
+        audienceRaw === 'leads_only' || audienceRaw === 'paid_only' ? audienceRaw : 'all';
+      const baseUrl = resolvePublicBaseUrl(req);
+      const blast = await sendBrandedNewsletterBatch(state, baseUrl, {
+        type: 'blog_post',
+        subject: `Novo no Blog EmagreSLIM: ${post.title}`,
+        headline: post.title,
+        eyebrow: `Blog EmagreSLIM · ${post.category}`,
+        bodyText: `Olá {{nome}},\n\nSeparamos um conteúdo novo do Blog EmagreSLIM para você:\n\n${post.excerpt}`,
+        coverImageUrl: post.coverImageUrl,
+        ctaLabel: 'Ler artigo completo no Blog',
+        ctaUrl: `/blog/${encodeURIComponent(post.slug)}`,
+        audience,
+        blogPostId: post.id,
+        blogSlug: post.slug
+      });
+      post.newsletterSentAt = new Date().toISOString();
+      await saveStore(state);
+      res.json({
+        ok: true,
+        sentCount: blast.sentCount,
+        failedCount: blast.failedCount,
+        skippedUnsubscribedCount: blast.skippedUnsubscribedCount,
+        mode: blast.mode,
+        campaign: blast.campaign,
+        blogPosts: state.blogPosts,
+        marketingCampaigns: state.marketingCampaigns || []
+      });
+    } catch (err) {
+      console.error('Blog notify error:', err);
+      res.status(500).json({ error: 'Erro interno ao disparar artigo por e-mail.' });
+    }
   });
 
   app.delete('/api/admin/blog/:id', requireAdmin, async (req, res) => {
@@ -3824,6 +4505,136 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
     }
     await saveStore(state);
     res.json({ ok: true, blogPosts: state.blogPosts });
+  });
+
+  // =========================================================================
+  // E-MAIL MARKETING, NEWSLETTER E CANCELAMENTO EM 1 CLIQUE (LGPD)
+  // =========================================================================
+  app.get('/api/newsletter/unsubscribe', async (req, res) => {
+    const email = String(req.query.email || '').trim().toLowerCase();
+    const token = String(req.query.token || '').trim();
+    const baseUrl = resolvePublicBaseUrl(req);
+
+    if (!verifyUnsubscribeToken(email, token)) {
+      res.status(400).type('html').send(
+        renderNewsletterPreferencePageHtml({
+          title: 'Link de cancelamento inválido',
+          message:
+            'Não foi possível validar sua solicitação. Use o link "Cancelar recebimento" no rodapé de um e-mail oficial do EmagreSLIM.',
+          baseUrl
+        })
+      );
+      return;
+    }
+
+    const state = await loadStore();
+    if (!state.unsubscribedEmails) state.unsubscribedEmails = [];
+    if (!state.unsubscribedEmails.includes(email)) {
+      state.unsubscribedEmails.push(email);
+      await saveStore(state);
+    }
+
+    res.status(200).type('html').send(
+      renderNewsletterPreferencePageHtml({
+        title: 'Recebimento cancelado com sucesso',
+        message: `O e-mail ${email} foi removido da nossa lista de campanhas e avisos do Blog EmagreSLIM. Seus acessos à Área do Cliente e PDFs contratados continuam funcionando normalmente.`,
+        actionLabel: 'Mudei de ideia — voltar a receber e-mails',
+        actionUrl: buildResubscribeUrl(baseUrl, email),
+        baseUrl
+      })
+    );
+  });
+
+  app.get('/api/newsletter/resubscribe', async (req, res) => {
+    const email = String(req.query.email || '').trim().toLowerCase();
+    const token = String(req.query.token || '').trim();
+    const baseUrl = resolvePublicBaseUrl(req);
+
+    if (!verifyUnsubscribeToken(email, token)) {
+      res.status(400).type('html').send(
+        renderNewsletterPreferencePageHtml({
+          title: 'Link inválido',
+          message: 'Não foi possível validar sua solicitação de reativação.',
+          baseUrl
+        })
+      );
+      return;
+    }
+
+    const state = await loadStore();
+    state.unsubscribedEmails = (state.unsubscribedEmails || []).filter(
+      e => e.trim().toLowerCase() !== email
+    );
+    await saveStore(state);
+
+    res.status(200).type('html').send(
+      renderNewsletterPreferencePageHtml({
+        title: 'Inscrição reativada!',
+        message: `O e-mail ${email} voltou a receber novidades, dicas nutricionais e novos artigos do Blog EmagreSLIM.`,
+        baseUrl
+      })
+    );
+  });
+
+  app.post('/api/admin/marketing/send', requireAdmin, async (req, res) => {
+    try {
+      const body = req.body || {};
+      const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
+      const bodyText = typeof body.bodyText === 'string' ? body.bodyText.trim() : '';
+      const ctaLabel = typeof body.ctaLabel === 'string' ? body.ctaLabel.trim().slice(0, 60) : '';
+      const ctaUrl = typeof body.ctaUrl === 'string' ? body.ctaUrl.trim() : '';
+      const testEmail = typeof body.testEmail === 'string' ? body.testEmail.trim().toLowerCase() : '';
+      const audienceRaw = String(body.audience || 'all');
+      const audience: MarketingAudience =
+        audienceRaw === 'leads_only' || audienceRaw === 'paid_only' ? audienceRaw : 'all';
+
+      if (subject.length < 3) {
+        res.status(400).json({ error: 'Informe um assunto com pelo menos 3 caracteres.' });
+        return;
+      }
+      if (bodyText.length < 10) {
+        res.status(400).json({ error: 'Escreva a mensagem do e-mail (mínimo 10 caracteres).' });
+        return;
+      }
+      if (testEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testEmail)) {
+        res.status(400).json({ error: 'Informe um e-mail de teste válido.' });
+        return;
+      }
+
+      const state = await loadStore();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const result = await sendBrandedNewsletterBatch(state, baseUrl, {
+        type: 'campaign',
+        subject,
+        headline: subject,
+        eyebrow: 'EmagreSLIM · Nutrição na Prática',
+        bodyText,
+        ctaLabel: ctaLabel || undefined,
+        ctaUrl: ctaUrl || undefined,
+        audience,
+        testEmail: testEmail || undefined
+      });
+
+      if (!testEmail) {
+        await saveStore(state);
+      }
+
+      res.json({
+        ok: true,
+        isTest: Boolean(testEmail),
+        sentCount: result.sentCount,
+        failedCount: result.failedCount,
+        skippedUnsubscribedCount: result.skippedUnsubscribedCount,
+        mode: result.mode,
+        errorDetail: result.errorDetail,
+        campaign: result.campaign,
+        marketingCampaigns: state.marketingCampaigns || [],
+        unsubscribedEmails: state.unsubscribedEmails || []
+      });
+    } catch (err) {
+      console.error('Admin marketing send error:', err);
+      res.status(500).json({ error: 'Erro interno ao enviar campanha de e-mail.' });
+    }
   });
 
   // =========================================================================
@@ -4186,6 +4997,248 @@ function buildSyncedLeads(state: StoreState): LeadRecord[] {
       draft,
       state: { ...state, leads: buildSyncedLeads(state) }
     });
+  });
+
+  // =========================================================================
+  // ADMIN — GERAR LINK DE PAGAMENTO VINCULADO AO LEAD (WHATSAPP FOLLOW-UP)
+  // =========================================================================
+  const handleAdminLeadPaymentLink = async (
+    req: express.Request,
+    res: express.Response,
+    explicitLeadId?: string
+  ) => {
+    try {
+      const body = req.body || {};
+      const leadId = String(explicitLeadId || body.leadId || '').trim();
+      const state = await loadStore();
+      if (!state.drafts) state.drafts = {};
+      if (!state.leads) state.leads = [];
+
+      const syncedLeads = buildSyncedLeads(state);
+      const bodyEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const lead =
+        (leadId ? syncedLeads.find(l => l.id === leadId) : undefined) ||
+        (bodyEmail ? syncedLeads.find(l => l.email.trim().toLowerCase() === bodyEmail) : undefined);
+
+      const email = (lead?.email || bodyEmail || '').trim().toLowerCase();
+      const memberName = (
+        lead?.memberName ||
+        (typeof body.memberName === 'string' ? body.memberName.trim() : '') ||
+        'Cliente EmagreSLIM'
+      ).trim();
+      const whatsapp = (
+        lead?.whatsapp ||
+        (typeof body.whatsapp === 'string' ? body.whatsapp.trim() : '')
+      ).trim();
+
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Lead sem e-mail válido para gerar link de pagamento.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const orderId = `ORD-WA-${Date.now().toString().slice(-6)}-${crypto
+        .randomBytes(2)
+        .toString('hex')
+        .toUpperCase()}`;
+      const totalAmountBrl = computeOrderTotalBrl(false);
+
+      const linkedFormData: AssessmentInput = {
+        ...PRESET_SCENARIOS.preset_a_eligible.data,
+        journeyType: 'new_profile',
+        memberName,
+        email,
+        whatsapp,
+        emailConfirmed: true,
+        sex: lead?.sex || (body.sex === 'masculino' ? 'masculino' : 'feminino'),
+        age: lead?.age && lead.age > 0 ? lead.age : Number(body.age) > 0 ? Number(body.age) : 34,
+        weightKg:
+          lead?.weightKg && lead.weightKg > 0
+            ? lead.weightKg
+            : Number(body.weightKg) > 0
+              ? Number(body.weightKg)
+              : 78,
+        heightCm:
+          lead?.heightCm && lead.heightCm > 0
+            ? lead.heightCm
+            : Number(body.heightCm) > 0
+              ? Number(body.heightCm)
+              : 165,
+        targetWeightKg:
+          lead?.targetWeightKg && lead.targetWeightKg > 0
+            ? lead.targetWeightKg
+            : Number(body.targetWeightKg) > 0
+              ? Number(body.targetWeightKg)
+              : 68,
+        freePrimaryBarrier:
+          lead?.primaryBarrier ||
+          (typeof body.primaryBarrier === 'string' ? body.primaryBarrier : ''),
+        goalDescription: '',
+        deadlineEvent: '',
+        recentWeightChange: 'estavel',
+        healthConditions: ['nenhuma'],
+        pregnantOrBreastfeeding: false,
+        bariatricHistory: false,
+        fluidRestriction: false,
+        emergencySymptoms: false,
+        medications: '',
+        unknownMedicationDose: false,
+        allergies: '',
+        allergySeverityUnknown: false,
+        intolerances: '',
+        dietaryPreference: 'onivoro',
+        shiftWorker: false,
+        hasFridge: true,
+        hasMicrowave: true,
+        budgetPriority: false,
+        preferredMealCount: 4,
+        hungerPeakTime: 'tarde_noite',
+        hungerCauseContext: '',
+        lossOfControlFrequency: 'nunca_raramente',
+        purgingOrCompensation: false,
+        weekendChanges: '',
+        keepFoods: '',
+        avoidFoods: '',
+        previousAttempts: '',
+        whatWouldMakeHard: '',
+        firstWeekChange: ''
+      };
+
+      const mpToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
+      const baseUrl = resolvePublicBaseUrl(req);
+      const checkoutItems = buildDiscountedCheckoutItems(false, 0, undefined);
+
+      if (mpToken) {
+        try {
+          const mpRes = await fetch('https://api.mercadopago.com/checkout/preferences', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${mpToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              items: checkoutItems,
+              payer: {
+                name: memberName,
+                email
+              },
+              external_reference: orderId,
+              back_urls: {
+                success: `${baseUrl}/?mp_status=approved&order_id=${orderId}`,
+                pending: `${baseUrl}/?mp_status=pending&order_id=${orderId}`,
+                failure: `${baseUrl}/?mp_status=failure&order_id=${orderId}`
+              },
+              auto_return: 'approved',
+              notification_url: `${baseUrl}/api/webhooks/mercadopago`,
+              statement_descriptor: 'EMAGRESLIM'
+            })
+          });
+
+          const mpRawText = await mpRes.text();
+          let mpData: { id?: string; init_point?: string; message?: string } = {};
+          try {
+            mpData = mpRawText ? (JSON.parse(mpRawText) as typeof mpData) : {};
+          } catch {
+            mpData = { message: `Resposta inesperada do Mercado Pago (HTTP ${mpRes.status}).` };
+          }
+
+          if (!mpRes.ok || !mpData.init_point) {
+            res.status(502).json({
+              error:
+                mpData.message ||
+                `Erro ao gerar link de pagamento no Mercado Pago (HTTP ${mpRes.status}).`
+            });
+            return;
+          }
+
+          state.drafts[orderId] = {
+            orderId,
+            email,
+            memberName,
+            emailConfirmed: true,
+            paymentStatus: 'pending',
+            includeChaFit21D: false,
+            totalAmountBrl,
+            upsellPaymentStatus: 'none',
+            mpPreferenceId: mpData.id,
+            eventSourceUrl: `${baseUrl}/`,
+            metaPurchaseSent: false,
+            metaUpsellSent: false,
+            formData: linkedFormData,
+            updatedAt: nowIso
+          };
+
+          upsertLeadRecord(state.leads, {
+            memberName,
+            email,
+            whatsapp,
+            sex: linkedFormData.sex,
+            age: linkedFormData.age,
+            weightKg: linkedFormData.weightKg,
+            heightCm: linkedFormData.heightCm,
+            targetWeightKg: linkedFormData.targetWeightKg,
+            primaryBarrier: linkedFormData.freePrimaryBarrier,
+            stage:
+              lead?.stage === 'cliente_pago' || lead?.stage === 'cliente_com_chafit'
+                ? lead.stage
+                : 'checkout_iniciado',
+            orderId,
+            totalAmountBrl
+          });
+
+          await saveStore(state);
+          res.json({
+            ok: true,
+            mode: 'mercadopago',
+            orderId,
+            paymentUrl: mpData.init_point,
+            totalAmountBrl
+          });
+          return;
+        } catch (err) {
+          console.error('Admin lead payment-link MP error:', err);
+          res.status(502).json({ error: 'Falha de comunicação com o Mercado Pago ao gerar link.' });
+          return;
+        }
+      }
+
+      // Modo preview/local (sem MERCADOPAGO_ACCESS_TOKEN)
+      state.drafts[orderId] = {
+        orderId,
+        email,
+        memberName,
+        emailConfirmed: true,
+        paymentStatus: 'approved',
+        includeChaFit21D: false,
+        totalAmountBrl,
+        paidAt: nowIso,
+        upsellPaymentStatus: 'none',
+        metaPurchaseSent: true,
+        metaUpsellSent: false,
+        formData: linkedFormData,
+        updatedAt: nowIso
+      };
+      await saveStore(state);
+
+      res.json({
+        ok: true,
+        mode: 'demo_preview',
+        orderId,
+        paymentUrl: `${baseUrl}/?mp_status=approved&order_id=${orderId}`,
+        totalAmountBrl
+      });
+    } catch (err) {
+      console.error('Admin lead payment-link unexpected error:', err);
+      res.status(500).json({ error: 'Erro interno ao gerar link de pagamento vinculado.' });
+    }
+  };
+
+  app.post('/api/admin/lead-payment-link', requireAdmin, async (req, res) => {
+    await handleAdminLeadPaymentLink(req, res);
+  });
+
+  app.post('/api/admin/leads/:leadId/payment-link', requireAdmin, async (req, res) => {
+    await handleAdminLeadPaymentLink(req, res, String(req.params.leadId || ''));
   });
 
   // =========================================================================
