@@ -342,6 +342,25 @@ export interface BlogPost {
   status: 'published' | 'draft';
   publishedAt: string;
   updatedAt: string;
+  newsletterSentAt?: string;
+}
+
+export type MarketingAudience = 'all' | 'leads_only' | 'paid_only';
+
+export interface MarketingCampaignRecord {
+  id: string;
+  type: 'campaign' | 'blog_post';
+  subject: string;
+  bodyText: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  audience: MarketingAudience;
+  blogPostId?: string;
+  blogSlug?: string;
+  sentCount: number;
+  failedCount: number;
+  skippedUnsubscribedCount: number;
+  createdAt: string;
 }
 
 export interface CouponRecord {
