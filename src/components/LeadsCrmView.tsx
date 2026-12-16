@@ -18,7 +18,8 @@ import {
   Search,
   ShieldCheck,
   UserPlus,
-  Users
+  Users,
+  XCircle
 } from 'lucide-react';
 import { BARRIER_EXPLANATIONS, PRESET_SCENARIOS } from '../shared/catalog';
 import { computeFreeMappingAnalysis } from '../shared/clinicalEngine';
@@ -51,6 +52,8 @@ interface LeadsCrmViewProps {
   onOpenAssessment?: (assessmentId: string) => void;
   onCreateManualClient?: (payload: ManualClientGrantPayload) => Promise<void>;
   onGrantLeadAccess?: (lead: LeadRecord, isCourtesy: boolean) => Promise<void>;
+  onResumeManualOrder?: (lead: LeadRecord) => Promise<void>;
+  onCancelManualGrant?: (lead: LeadRecord) => Promise<void>;
   onRefreshAdminState?: () => void;
 }
 
@@ -142,6 +145,13 @@ function buildPaidResumeWhatsappMessage(lead: LeadRecord): string {
   const firstName = lead.memberName.trim().split(/\s+/)[0] || '';
   const greeting = firstName ? `Olá ${firstName},` : 'Olá,';
   const resumeUrl = lead.resumePaidUrl || `${window.location.origin}/cliente`;
+  if (lead.isCourtesy) {
+    return [
+      `${greeting} liberamos o seu acesso especial ao Plano Alimentar EmagreSLIM! Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar individualizado:`,
+      resumeUrl,
+      'EmagreSLIM, você Slim.'
+    ].join('\n\n');
+  }
   return [
     `${greeting} seu pagamento foi confirmado mas ainda não recebemos suas respostas para enviar seu plano individualizado. Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar:`,
     resumeUrl,
@@ -214,6 +224,8 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   onOpenAssessment,
   onCreateManualClient,
   onGrantLeadAccess,
+  onResumeManualOrder,
+  onCancelManualGrant,
   onRefreshAdminState
 }) => {
   const [search, setSearch] = useState('');
@@ -296,7 +308,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     if (!adminToken || !lead.email) return;
     if (mode === 'paid_resume') {
       const wait = getPaidReminderWaitState(lead.paidAt, nowMs);
-      if (!wait.unlocked && !forceOverride) {
+      if (!lead.isManualGrant && !wait.unlocked && !forceOverride) {
         setWaErrorByLead(prev => ({
           ...prev,
           [lead.id]: `Trava de 30 minutos ativa: pagamento confirmado há ${wait.elapsedMin} min. Aguarde mais ${wait.remainingMin} min.`
@@ -443,7 +455,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     });
 
     const wait = getPaidReminderWaitState(lead.paidAt, nowMs);
-    if (!wait.unlocked && !forceOverride) {
+    if (!lead.isManualGrant && !wait.unlocked && !forceOverride) {
       setWaErrorByLead(prev => ({
         ...prev,
         [lead.id]: `Trava de 30 minutos: pagamento confirmado há ${wait.elapsedMin} min. Aguarde mais ${wait.remainingMin} min antes de enviar.`
@@ -1119,8 +1131,27 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                         </td>
 
                         <td className="py-3 px-3 space-y-1">
-                          <p className={`font-semibold ${stageMeta.colorClass}`}>
-                            {stageMeta.label}
+                          <p
+                            className={`font-semibold ${
+                              lead.isCourtesy
+                                ? 'text-teal-800'
+                                : lead.isManualGrant
+                                  ? 'text-indigo-800'
+                                  : stageMeta.colorClass
+                            }`}
+                          >
+                            {lead.isCourtesy
+                              ? 'Cortesia (R$ 0,00 · Manual)'
+                              : lead.isManualGrant
+                                ? `Liberação Manual${
+                                    typeof lead.totalAmountBrl === 'number' && lead.totalAmountBrl > 0
+                                      ? ` (${lead.totalAmountBrl.toLocaleString('pt-BR', {
+                                          style: 'currency',
+                                          currency: 'BRL'
+                                        })})`
+                                      : ''
+                                  }`
+                                : stageMeta.label}
                           </p>
                           {isPendingPaidQuest && (
                             <div className="space-y-1">
@@ -1128,7 +1159,14 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                 Falta finalizar · Etapa {lead.lastPaidStep || 1}/{lead.paidTotalSteps || 18}
                                 {lead.lastPaidStepLabel ? ` (${lead.lastPaidStepLabel})` : ''}
                               </p>
-                              {!wait30.unlocked ? (
+                              {lead.isManualGrant ? (
+                                <p className="text-[11px] font-medium text-teal-800 flex items-center gap-1">
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    Liberação manual · Sem e-mail automático (você decide preencher ou enviar o link)
+                                  </span>
+                                </p>
+                              ) : !wait30.unlocked ? (
                                 <p className="text-[11px] font-medium text-amber-800 flex items-center gap-1">
                                   <Clock className="w-3 h-3 shrink-0" />
                                   <span>
@@ -1258,10 +1296,22 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                 </button>
                               )}
 
-                            {/* CASO 2: CLIENTE PAGO QUE AINDA NÃO PREENCHEU O QUESTIONÁRIO (COM TRAVA DE 30 MIN + DUPLICIDADE) */}
+                            {/* CASO 2: CLIENTE PAGO OU CORTESIA QUE AINDA NÃO PREENCHEU O QUESTIONÁRIO */}
                             {isPendingPaidQuest && lead.resumePaidUrl && (
                               <>
-                                {!wait30.unlocked ? (
+                                {lead.isManualGrant && onResumeManualOrder && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onResumeManualOrder(lead)}
+                                    title="Abrir o questionário agora aqui na sua tela para você preencher para este cliente"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <PlayCircle className="w-3.5 h-3.5" />
+                                    <span>Preencher Agora</span>
+                                  </button>
+                                )}
+
+                                {!lead.isManualGrant && !wait30.unlocked ? (
                                   <span
                                     title="Trava de segurança: aguarde 30 minutos após o pagamento para evitar enviar cobrança enquanto o cliente ainda está preenchendo"
                                     className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-not-allowed"
@@ -1276,29 +1326,37 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                         type="button"
                                         disabled={waBusyLeadId === lead.id}
                                         onClick={() => void handleTriggerPaidReminderWhatsapp(lead)}
-                                        title="Valida a trava no servidor e abre o WhatsApp com a mensagem oficial e link para preencher o questionário"
+                                        title={
+                                          lead.isCourtesy
+                                            ? 'Abre o WhatsApp com mensagem de acesso especial liberado e o link do questionário'
+                                            : 'Valida a trava no servidor e abre o WhatsApp com a mensagem oficial e link para preencher o questionário'
+                                        }
                                         className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 ${
                                           confirmResendKey === `wa_rem_${lead.id}`
                                             ? 'bg-rose-600 hover:bg-rose-700 text-white'
                                             : lead.paidReminderSentAt
                                               ? 'border border-amber-500 bg-amber-50 hover:bg-amber-100 text-amber-950'
-                                              : 'bg-amber-600 hover:bg-amber-700 text-white'
+                                              : lead.isManualGrant
+                                                ? 'bg-teal-700 hover:bg-teal-800 text-white'
+                                                : 'bg-amber-600 hover:bg-amber-700 text-white'
                                         }`}
                                       >
                                         <MessageCircle className="w-3.5 h-3.5" />
                                         <span>
                                           {waBusyLeadId === lead.id
-                                            ? 'Validando trava...'
+                                            ? 'Validando...'
                                             : confirmResendKey === `wa_rem_${lead.id}`
                                               ? 'Já enviado — Confirmar reenvio?'
-                                              : lead.paidReminderSentAt
-                                                ? 'Reenviar WhatsApp (Link)'
-                                                : 'WhatsApp Lembrete (Link)'}
+                                              : lead.isManualGrant
+                                                ? 'WhatsApp (Enviar Link)'
+                                                : lead.paidReminderSentAt
+                                                  ? 'Reenviar WhatsApp (Link)'
+                                                  : 'WhatsApp Lembrete (Link)'}
                                         </span>
                                         <ExternalLink className="w-3 h-3" />
                                       </button>
                                     )}
-                                    {adminToken && lead.email && (
+                                    {adminToken && lead.email && !lead.isManualGrant && (
                                       <button
                                         type="button"
                                         disabled={recoveryEmailBusyId === lead.id}
@@ -1350,10 +1408,36 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                   ) : (
                                     <>
                                       <Copy className="w-3.5 h-3.5" />
-                                      <span>Copiar link pago</span>
+                                      <span>Copiar link</span>
                                     </>
                                   )}
                                 </button>
+                                {lead.isManualGrant && onCancelManualGrant && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (confirmResendKey !== `cancel_${lead.id}`) {
+                                        setConfirmResendKey(`cancel_${lead.id}`);
+                                        return;
+                                      }
+                                      setConfirmResendKey(null);
+                                      void onCancelManualGrant(lead);
+                                    }}
+                                    title="Cancela esta liberação manual/cortesia e volta o cadastro para Lead Grátis"
+                                    className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 whitespace-nowrap ${
+                                      confirmResendKey === `cancel_${lead.id}`
+                                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                        : 'border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800'
+                                    }`}
+                                  >
+                                    <XCircle className="w-3.5 h-3.5" />
+                                    <span>
+                                      {confirmResendKey === `cancel_${lead.id}`
+                                        ? 'Confirmar cancelamento?'
+                                        : 'Cancelar Liberação'}
+                                    </span>
+                                  </button>
+                                )}
                               </>
                             )}
 
