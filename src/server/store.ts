@@ -14,6 +14,7 @@ import type {
   EmailOutboxItem,
   GtmAuditEvent,
   LeadRecord,
+  MarketingCampaignRecord,
   RefundRequestRecord
 } from '../shared/types.js';
 
@@ -45,6 +46,11 @@ export interface OrderDraft {
   metaUpsellSent?: boolean;
   isManualGrant?: boolean;
   manualGrantNote?: string;
+  currentPaidStep?: number;
+  paidTotalSteps?: number;
+  paidStepLabel?: string;
+  paidReminderSentAt?: string;
+  paidReminderChannel?: 'email' | 'whatsapp' | 'auto_email';
   formData?: AssessmentInput;
   updatedAt: string;
 }
@@ -70,6 +76,8 @@ export interface StoreState {
   commissions: AffiliateCommission[];
   payoutRequests: AffiliatePayoutRequest[];
   refundRequests: RefundRequestRecord[];
+  unsubscribedEmails?: string[];
+  marketingCampaigns?: MarketingCampaignRecord[];
 }
 
 const STORE_ROW_KEY = 'emagreslim_main_store';
@@ -303,7 +311,9 @@ export function createInitialState(): StoreState {
     affiliates: {},
     commissions: [],
     payoutRequests: [],
-    refundRequests: []
+    refundRequests: [],
+    unsubscribedEmails: [],
+    marketingCampaigns: []
   };
 }
 
@@ -332,7 +342,13 @@ export async function loadStore(): Promise<StoreState> {
           affiliates: parsed.affiliates || {},
           commissions: Array.isArray(parsed.commissions) ? parsed.commissions : [],
           payoutRequests: Array.isArray(parsed.payoutRequests) ? parsed.payoutRequests : [],
-          refundRequests: Array.isArray(parsed.refundRequests) ? parsed.refundRequests : []
+          refundRequests: Array.isArray(parsed.refundRequests) ? parsed.refundRequests : [],
+          unsubscribedEmails: Array.isArray(parsed.unsubscribedEmails)
+            ? parsed.unsubscribedEmails
+            : [],
+          marketingCampaigns: Array.isArray(parsed.marketingCampaigns)
+            ? parsed.marketingCampaigns
+            : []
         };
       }
       const initial = createInitialState();
@@ -368,7 +384,13 @@ export async function loadStore(): Promise<StoreState> {
       affiliates: parsed.affiliates || {},
       commissions: Array.isArray(parsed.commissions) ? parsed.commissions : [],
       payoutRequests: Array.isArray(parsed.payoutRequests) ? parsed.payoutRequests : [],
-      refundRequests: Array.isArray(parsed.refundRequests) ? parsed.refundRequests : []
+      refundRequests: Array.isArray(parsed.refundRequests) ? parsed.refundRequests : [],
+      unsubscribedEmails: Array.isArray(parsed.unsubscribedEmails)
+        ? parsed.unsubscribedEmails
+        : [],
+      marketingCampaigns: Array.isArray(parsed.marketingCampaigns)
+        ? parsed.marketingCampaigns
+        : []
     };
   } catch {
     return createInitialState();
