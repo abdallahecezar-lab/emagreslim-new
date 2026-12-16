@@ -5,16 +5,22 @@ import {
   ArrowRight,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CreditCard,
   Download,
   Droplets,
   FileText,
   Flame,
+  Lock,
   Mail,
   MessageCircle,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Tag,
+  TrendingDown,
+  UserCheck,
   Utensils,
   X
 } from 'lucide-react';
@@ -29,6 +35,44 @@ import { pushDataLayerEvent } from '../utils/analytics';
 import { exportFreeMappingPdf } from '../utils/pdfExport';
 import { WaterCupIllustration } from './PortionIllustration';
 
+export interface PendingPaidOrderPayload {
+  orderId: string;
+  email?: string;
+  memberName?: string;
+  resumeToken?: string;
+  includeChaFit21D: boolean;
+  totalAmountBrl: number;
+  currentPaidStep?: number;
+  paidStepLabel?: string;
+  formData?: AssessmentInput | null;
+}
+
+interface ExistingFreeLeadPayload {
+  leadId: string;
+  dateIso: string;
+  stage: string;
+  profile: {
+    memberName: string;
+    email: string;
+    whatsapp: string;
+    sex: 'feminino' | 'masculino';
+    age: number;
+    heightCm: number;
+    weightKg: number;
+    targetWeightKg: number;
+    primaryBarrier: string;
+    waterIntakeLiters: number;
+    exerciseMinutesPerWeek: number;
+  };
+}
+
+function formatShortBrDate(iso?: string): string {
+  if (!iso) return 'uma data anterior';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'uma data anterior';
+  return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
 interface FreeAssessmentInteractiveProps {
   freeMappingStep: number;
   setFreeMappingStep: (step: number) => void;
@@ -36,6 +80,7 @@ interface FreeAssessmentInteractiveProps {
   setFormData: React.Dispatch<React.SetStateAction<AssessmentInput>>;
   onCompleteFreeMapping: () => Promise<void>;
   onConfirmReturningProfile?: (profile: AssessmentInput) => Promise<void>;
+  onResumePaidOrder?: (order: PendingPaidOrderPayload) => void;
   onOpenClientPortal?: () => void;
   onBackToLanding: () => void;
   isSubmitting: boolean;
@@ -56,6 +101,23 @@ const PROGRESS_BY_STEP: Record<number, number> = {
   12: 86,
   13: 93,
   14: 100
+};
+
+const FREE_STEP_LABELS: Record<number, string> = {
+  1: 'Início do Perfil',
+  2: 'Nome',
+  3: 'WhatsApp e E-mail',
+  4: 'Data de nascimento',
+  5: 'Sexo biológico',
+  6: 'Altura',
+  7: 'Peso atual',
+  8: 'Meta de peso',
+  9: 'Rotina diária',
+  10: 'Frequência de exercício',
+  11: 'Tentativas anteriores',
+  12: 'Maior dificuldade',
+  13: 'Consumo de água',
+  14: 'Segurança clínica'
 };
 
 const DIFFICULTY_OPTIONS = [
@@ -151,6 +213,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
   setFormData,
   onCompleteFreeMapping,
   onConfirmReturningProfile,
+  onResumePaidOrder,
   onOpenClientPortal,
   onBackToLanding,
   isSubmitting
@@ -167,6 +230,11 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
   const [lookupNotFound, setLookupNotFound] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [editingReturningData, setEditingReturningData] = useState(false);
+  const [contactCheckBusy, setContactCheckBusy] = useState(false);
+  const [existingFreeLead, setExistingFreeLead] = useState<ExistingFreeLeadPayload | null>(null);
+  const [foundPendingPaidOrder, setFoundPendingPaidOrder] = useState<PendingPaidOrderPayload | null>(
+    null
+  );
   const [foundProfile, setFoundProfile] = useState<{
     memberName: string;
     email: string;
@@ -237,6 +305,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
         setLookupNotFound(true);
         return;
       }
+      setFoundPendingPaidOrder(data.pendingPaidOrder || null);
       setFoundProfile(data.profile);
       setEditingReturningData(false);
       setReturningPhase('confirm');
@@ -286,9 +355,156 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     });
   }, [step, progressPercent]);
 
-  const goToStep = (nextStep: number) => {
+  const syncFreeProgressToServer = async (
+    nextStep: number,
+    overrides?: {
+      memberName?: string;
+      email?: string;
+      whatsapp?: string;
+      partialData?: Partial<AssessmentInput>;
+      forceNewFreeAssessment?: boolean;
+    }
+  ): Promise<{
+    pendingPaidOrder: PendingPaidOrderPayload | null;
+    existingFreeLead: ExistingFreeLeadPayload | null;
+  }> => {
+    const emailToSend = (overrides?.email ?? emailStr ?? formData.email).trim();
+    const whatsappToSend = (overrides?.whatsapp ?? whatsappStr ?? formData.whatsapp).trim();
+    const nameToSend = (overrides?.memberName ?? nameStr ?? formData.memberName).trim();
+    const hasContact =
+      emailToSend.includes('@') || whatsappToSend.replace(/\D/g, '').length >= 10;
+    if (!hasContact) return { pendingPaidOrder: null, existingFreeLead: null };
+
+    try {
+      const res = await fetch('/api/free-mapping/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memberName: nameToSend,
+          email: emailToSend,
+          whatsapp: whatsappToSend,
+          stepNumber: nextStep,
+          stepLabel: FREE_STEP_LABELS[nextStep] || `Etapa ${nextStep}/14`,
+          forceNewFreeAssessment: Boolean(overrides?.forceNewFreeAssessment),
+          partialData: {
+            sex: overrides?.partialData?.sex ?? formData.sex,
+            age: overrides?.partialData?.age ?? formData.age,
+            heightCm: overrides?.partialData?.heightCm ?? formData.heightCm,
+            weightKg: overrides?.partialData?.weightKg ?? formData.weightKg,
+            targetWeightKg: overrides?.partialData?.targetWeightKg ?? formData.targetWeightKg,
+            freePrimaryBarrier:
+              overrides?.partialData?.freePrimaryBarrier ?? formData.freePrimaryBarrier
+          }
+        })
+      });
+      if (!res.ok) return { pendingPaidOrder: null, existingFreeLead: null };
+      const data = (await res.json()) as {
+        pendingPaidOrder?: PendingPaidOrderPayload | null;
+        existingFreeLead?: ExistingFreeLeadPayload | null;
+      };
+      return {
+        pendingPaidOrder: data.pendingPaidOrder || null,
+        existingFreeLead: data.existingFreeLead || null
+      };
+    } catch {
+      return { pendingPaidOrder: null, existingFreeLead: null };
+    }
+  };
+
+  const goToStep = (nextStep: number, partialOverride?: Partial<AssessmentInput>) => {
     setStepError(null);
+    if (nextStep >= 4) {
+      void syncFreeProgressToServer(nextStep, {
+        partialData: partialOverride,
+        forceNewFreeAssessment: true
+      });
+    }
     setFreeMappingStep(nextStep);
+  };
+
+  const handleStep3ContactContinue = async () => {
+    const whatsappDigits = whatsappStr.replace(/\D/g, '');
+    if (whatsappDigits.length < 10) {
+      setStepError('Informe seu WhatsApp com DDD (ex.: (11) 99999-9999).');
+      return;
+    }
+    const cleanEmail = emailStr.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setStepError('Informe um endereço de e-mail válido para continuar.');
+      return;
+    }
+
+    setStepError(null);
+    setFormData(prev => ({
+      ...prev,
+      memberName: nameStr.trim() || prev.memberName,
+      whatsapp: whatsappStr,
+      email: cleanEmail
+    }));
+
+    setContactCheckBusy(true);
+    try {
+      const result = await syncFreeProgressToServer(3, {
+        memberName: nameStr.trim() || formData.memberName,
+        email: cleanEmail,
+        whatsapp: whatsappStr
+      });
+      if (result.pendingPaidOrder && onResumePaidOrder) {
+        onResumePaidOrder(result.pendingPaidOrder);
+        return;
+      }
+      if (result.existingFreeLead) {
+        setExistingFreeLead(result.existingFreeLead);
+        return;
+      }
+    } finally {
+      setContactCheckBusy(false);
+    }
+
+    setFreeMappingStep(4);
+  };
+
+  const handleOpenPreviousFreeAssessment = async () => {
+    if (!existingFreeLead) return;
+    const p = existingFreeLead.profile;
+    const merged: AssessmentInput = {
+      ...formData,
+      journeyType: 'new_profile',
+      memberName: p.memberName || nameStr.trim() || formData.memberName,
+      email: p.email || emailStr.trim() || formData.email,
+      whatsapp: p.whatsapp || whatsappStr || formData.whatsapp,
+      sex: p.sex,
+      age: Number(p.age) || 34,
+      heightCm: Number(p.heightCm) || 165,
+      weightKg: Number(p.weightKg) || 75,
+      targetWeightKg: Number(p.targetWeightKg) || 68,
+      freePrimaryBarrier: p.primaryBarrier || 'fome_noturna_tarde',
+      waterIntakeLiters: Number(p.waterIntakeLiters) || 1.5,
+      exerciseMinutesPerWeek: Number(p.exerciseMinutesPerWeek) || 90
+    };
+    setFormData(merged);
+    setExistingFreeLead(null);
+    if (onConfirmReturningProfile) {
+      await onConfirmReturningProfile(merged);
+    } else {
+      await onCompleteFreeMapping();
+    }
+  };
+
+  const handleStartFreshFreeAssessment = async () => {
+    setExistingFreeLead(null);
+    setContactCheckBusy(true);
+    try {
+      await syncFreeProgressToServer(4, {
+        memberName: nameStr.trim() || formData.memberName,
+        email: emailStr.trim(),
+        whatsapp: whatsappStr,
+        forceNewFreeAssessment: true
+      });
+    } finally {
+      setContactCheckBusy(false);
+    }
+    setFreeMappingStep(4);
   };
 
   const toggleSafetyChoice = (key: string) => {
@@ -301,7 +517,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     });
   };
 
-  const applySafetyAndContinue = () => {
+  const applySafetyAndSubmit = async () => {
     if (safetyChoices.length === 0) {
       setStepError('Selecione ao menos uma opção (ou "Nenhuma dessas condições") para continuar.');
       return;
@@ -329,24 +545,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     }
 
     setShowPregnancyIneligible(false);
-    goToStep(14);
-  };
-
-  const handleStep14Submit = async () => {
-    const whatsappDigits = whatsappStr.replace(/\D/g, '');
-    if (whatsappDigits.length < 10) {
-      setStepError('Informe seu WhatsApp com DDD (ex.: (11) 99999-9999).');
-      return;
-    }
-    const cleanEmail = emailStr.trim();
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setStepError('Informe um endereço de e-mail válido para receber seu Mapeamento.');
-      return;
-    }
 
     const sanity = evaluateDataSanityLock({
       memberName: nameStr.trim() || formData.memberName,
-      whatsapp: whatsappStr,
+      whatsapp: whatsappStr || formData.whatsapp,
       age: formData.age,
       heightCm: formData.heightCm,
       weightKg: formData.weightKg,
@@ -355,8 +557,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
     if (sanity.blocked) {
       setContactConfirmDone(false);
       setContactConfirmError(null);
-      setContactConfirmWhatsapp(whatsappStr);
-      setUnusualDataState({ returnStep: 7, reasons: sanity.reasons });
+      setContactConfirmWhatsapp(whatsappStr || formData.whatsapp || '');
+      setUnusualDataState({ returnStep: 8, reasons: sanity.reasons });
       return;
     }
 
@@ -519,7 +721,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             type="button"
             onClick={() => {
               setShowPregnancyIneligible(false);
-              goToStep(13);
+              goToStep(14);
             }}
             className="px-4 py-2.5 rounded-lg border border-stone-300 text-xs font-semibold text-stone-700 hover:bg-stone-50"
           >
@@ -954,7 +1156,33 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
               </div>
             )}
 
-            {foundProfile.hasPaidPlan && onOpenClientPortal && (
+            {foundPendingPaidOrder && onResumePaidOrder ? (
+              <div className="p-4 rounded-xl bg-emerald-50 border-2 border-[#03422A] space-y-3 text-xs text-[#03422A]">
+                <div className="space-y-1">
+                  <p className="font-bold text-sm flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#73AF04] shrink-0" />
+                    <span>
+                      Pagamento já confirmado! Pedido #{foundPendingPaidOrder.orderId}
+                    </span>
+                  </p>
+                  <p className="text-stone-700 leading-relaxed">
+                    Encontramos sua compra paga aguardando a finalização do questionário completo
+                    {foundPendingPaidOrder.currentPaidStep && foundPendingPaidOrder.currentPaidStep > 1
+                      ? ` (parou na etapa ${foundPendingPaidOrder.currentPaidStep})`
+                      : ''}
+                    . Clique abaixo para continuar direto na parte paga — sem voltar para a avaliação grátis.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onResumePaidOrder(foundPendingPaidOrder)}
+                  className="w-full sm:w-auto px-5 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  <span>Continuar meu Questionário Pago agora</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            ) : foundProfile.hasPaidPlan && onOpenClientPortal ? (
               <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs text-[#03422A]">
                 <span>
                   Você já possui um plano pago no EmagreSLIM! Para baixar seus PDFs pagos ou fazer uma Reavaliação, acesse a Área do Cliente.
@@ -967,30 +1195,45 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                   Ir para Área do Cliente
                 </button>
               </div>
-            )}
+            ) : null}
 
             <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={() => setReturningPhase('lookup')}
+                onClick={() => {
+                  setFoundPendingPaidOrder(null);
+                  setReturningPhase('lookup');
+                }}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Buscar outro cadastro
               </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => void handleProceedConfirmedReturningProfile()}
-                className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {isSubmitting
-                    ? 'Abrindo seu resultado...'
-                    : 'Tudo certo! Ir para meu PDF grátis'}
-                </span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+              {foundPendingPaidOrder && onResumePaidOrder ? (
+                <button
+                  type="button"
+                  onClick={() => onResumePaidOrder(foundPendingPaidOrder)}
+                  className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Ir direto para minha Avaliação Paga</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() => void handleProceedConfirmedReturningProfile()}
+                  className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {isSubmitting
+                      ? 'Abrindo seu resultado...'
+                      : 'Tudo certo! Ir para meu PDF grátis'}
+                  </span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1054,8 +1297,208 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 3 — 21% */}
+        {/* ETAPA 3 — 21% (WHATSAPP + E-MAIL LOGO APÓS O NOME — SINCRONIZA, DETECTA PAGAMENTO OU AVALIAÇÃO ANTERIOR) */}
         {step === 3 && (
+          <div className="space-y-5">
+            {existingFreeLead ? (
+              <div className="space-y-5">
+                <div className="space-y-1.5">
+                  <span className="text-xs font-semibold text-[#03422A] inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    <span>Avaliação anterior localizada</span>
+                  </span>
+                  <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                    Você já realizou uma avaliação grátis em{' '}
+                    {formatShortBrDate(existingFreeLead.dateIso)}
+                  </h2>
+                  <p className="text-sm text-stone-600 leading-relaxed">
+                    Encontramos seus dados salvos! Você prefere abrir e baixar sua avaliação anterior agora ou preencher uma nova avaliação gratuita atualizada (que ficará salva no seu cadastro)?
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 text-xs text-stone-700 space-y-1.5 tabular-nums">
+                  <p className="font-semibold text-stone-900">
+                    {existingFreeLead.profile.memberName} ({existingFreeLead.profile.email})
+                  </p>
+                  <p>
+                    <strong>Peso registrado:</strong> {existingFreeLead.profile.weightKg} kg →{' '}
+                    <strong>Meta:</strong> {existingFreeLead.profile.targetWeightKg} kg ·{' '}
+                    <strong>Altura:</strong> {existingFreeLead.profile.heightCm} cm
+                  </p>
+                  <p className="text-stone-600">
+                    <strong>Principal dificuldade:</strong>{' '}
+                    {BARRIER_EXPLANATIONS[existingFreeLead.profile.primaryBarrier]?.title ||
+                      existingFreeLead.profile.primaryBarrier ||
+                      'Organização e constância alimentar'}
+                  </p>
+                </div>
+
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => void handleOpenPreviousFreeAssessment()}
+                    className="w-full px-5 py-4 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 text-left">
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>
+                        {isSubmitting
+                          ? 'Abrindo sua avaliação...'
+                          : `Ver e baixar minha avaliação de ${formatShortBrDate(existingFreeLead.dateIso)}`}
+                      </span>
+                    </span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={contactCheckBusy}
+                    onClick={() => void handleStartFreshFreeAssessment()}
+                    className="w-full px-5 py-3.5 rounded-xl border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] text-sm font-semibold flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 text-left">
+                      <RefreshCw className="w-4 h-4 shrink-0" />
+                      <span>Quero realizar uma nova avaliação grátis atualizada</span>
+                    </span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
+                </div>
+
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setExistingFreeLead(null)}
+                    className="text-xs font-medium text-stone-500 hover:text-stone-800 underline underline-offset-2"
+                  >
+                    Usar outro e-mail ou WhatsApp
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-1.5">
+                  <span className="text-xs font-semibold text-[#03422A]">
+                    100% Gratuito · Leva menos de 2 minutos
+                  </span>
+                  <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                    Para onde enviamos seu Diagnóstico + PDF grátis
+                    {nameStr.trim() ? `, ${nameStr.trim().split(/\s+/)[0]}` : ''}?
+                  </h2>
+                  <p className="text-sm text-stone-600">
+                    Salvamos seu progresso automaticamente e, ao finalizar, você libera na hora sua análise completa em PDF.
+                  </p>
+                </div>
+
+                {/* Incentivo claro do que a pessoa desbloqueia ao preencher */}
+                <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2 text-xs text-stone-800">
+                  <p className="font-semibold text-[#03422A]">
+                    O que você vai receber gratuitamente ao concluir:
+                  </p>
+                  <ul className="space-y-1.5">
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#03422A] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Sua meta calórica e litros de água</strong> calculados para o seu corpo e rotina
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#03422A] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Gráfico com sua projeção real de emagrecimento</strong> até atingir seu peso-meta
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#03422A] shrink-0 mt-0.5" />
+                      <span>
+                        <strong>PDF gratuito para baixar na hora</strong> + progresso salvo caso já tenha cadastro
+                      </span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="space-y-4">
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
+                      <MessageCircle className="w-3.5 h-3.5 text-[#03422A]" />
+                      <span>WhatsApp com DDD</span>
+                    </span>
+                    <input
+                      type="tel"
+                      inputMode="tel"
+                      value={whatsappStr}
+                      onChange={e => {
+                        const formatted = formatWhatsappMask(e.target.value);
+                        setStepError(null);
+                        setWhatsappStr(formatted);
+                        setFormData(prev => ({ ...prev, whatsapp: formatted }));
+                      }}
+                      placeholder="(11) 99999-9999"
+                      className="w-full px-4 py-3.5 rounded-xl border border-stone-200 text-sm tabular-nums text-stone-900 focus:outline-none focus:border-[#03422A]"
+                    />
+                  </label>
+
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-[#03422A]" />
+                      <span>Seu melhor e-mail</span>
+                    </span>
+                    <input
+                      type="email"
+                      value={emailStr}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setStepError(null);
+                        setEmailStr(val);
+                        setFormData(prev => ({ ...prev, email: val.trim() }));
+                      }}
+                      placeholder="voce@exemplo.com"
+                      className="w-full px-4 py-3.5 rounded-xl border border-stone-200 text-sm text-stone-900 focus:outline-none focus:border-[#03422A]"
+                    />
+                  </label>
+                </div>
+
+                {stepError && (
+                  <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{stepError}</span>
+                  </p>
+                )}
+
+                <div className="pt-2 flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => goToStep(2)}
+                    className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                  >
+                    Voltar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={contactCheckBusy}
+                    onClick={() => void handleStep3ContactContinue()}
+                    className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <span>
+                      {contactCheckBusy ? 'Sincronizando...' : 'Liberar próxima etapa'}
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-stone-500 leading-relaxed flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 shrink-0 text-stone-400" />
+                  <span>
+                    Sem spam. Usamos seus dados apenas para salvar seu progresso, entregar seu PDF gratuito e localizar seu cadastro.
+                  </span>
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ETAPA 4 — 29% (DATA DE NASCIMENTO) */}
+        {step === 4 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Conhecendo você</span>
@@ -1100,7 +1543,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(2)}
+                onClick={() => goToStep(3)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1119,10 +1562,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setContactConfirmDone(false);
                     setContactConfirmError(null);
                     setContactConfirmWhatsapp(whatsappStr);
-                    setUnusualDataState({ returnStep: 3, reasons: sanity.reasons });
+                    setUnusualDataState({ returnStep: 4, reasons: sanity.reasons });
                     return;
                   }
-                  goToStep(4);
+                  goToStep(5, { age: computed });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1132,8 +1575,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 4 — 29% */}
-        {step === 4 && (
+        {/* ETAPA 5 — 36% (SEXO BIOLÓGICO) */}
+        {step === 5 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Conhecendo você</span>
@@ -1179,7 +1622,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(3)}
+                onClick={() => goToStep(4)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1191,7 +1634,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Selecione uma opção para calcular corretamente seu gasto calórico.');
                     return;
                   }
-                  goToStep(5);
+                  goToStep(6, { sex: sexChoice });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1201,8 +1644,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 5 — 36% (Sem bug de zero à frente) */}
-        {step === 5 && (
+        {/* ETAPA 6 — 43% (ALTURA) */}
+        {step === 6 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Seu ponto de partida</span>
@@ -1244,7 +1687,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(4)}
+                onClick={() => goToStep(5)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1266,10 +1709,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setContactConfirmDone(false);
                     setContactConfirmError(null);
                     setContactConfirmWhatsapp(whatsappStr);
-                    setUnusualDataState({ returnStep: 5, reasons: sanity.reasons });
+                    setUnusualDataState({ returnStep: 6, reasons: sanity.reasons });
                     return;
                   }
-                  goToStep(6);
+                  goToStep(7, { heightCm: parsed });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1279,8 +1722,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 6 — 43% (Texto decimal pt-BR sem zero automático) */}
-        {step === 6 && (
+        {/* ETAPA 7 — 50% (PESO ATUAL) */}
+        {step === 7 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Seu ponto de partida</span>
@@ -1317,7 +1760,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(5)}
+                onClick={() => goToStep(6)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1340,10 +1783,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setContactConfirmDone(false);
                     setContactConfirmError(null);
                     setContactConfirmWhatsapp(whatsappStr);
-                    setUnusualDataState({ returnStep: 6, reasons: sanity.reasons });
+                    setUnusualDataState({ returnStep: 7, reasons: sanity.reasons });
                     return;
                   }
-                  goToStep(7);
+                  goToStep(8, { weightKg: parsed });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1353,8 +1796,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 7 — 50% */}
-        {step === 7 && (
+        {/* ETAPA 8 — 57% (META DE PESO) */}
+        {step === 8 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Seu objetivo</span>
@@ -1400,7 +1843,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(6)}
+                onClick={() => goToStep(7)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1424,10 +1867,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setContactConfirmDone(false);
                     setContactConfirmError(null);
                     setContactConfirmWhatsapp(whatsappStr);
-                    setUnusualDataState({ returnStep: 7, reasons: sanity.reasons });
+                    setUnusualDataState({ returnStep: 8, reasons: sanity.reasons });
                     return;
                   }
-                  goToStep(8);
+                  goToStep(9, { targetWeightKg: parsed });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1437,8 +1880,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 8 — 57% */}
-        {step === 8 && (
+        {/* ETAPA 9 — 64% (ROTINA DIÁRIA) */}
+        {step === 9 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Sua rotina</span>
@@ -1502,7 +1945,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(7)}
+                onClick={() => goToStep(8)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1514,7 +1957,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Selecione como é a maior parte do seu dia.');
                     return;
                   }
-                  goToStep(9);
+                  goToStep(10);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1524,8 +1967,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 9 — 64% */}
-        {step === 9 && (
+        {/* ETAPA 10 — 71% (EXERCÍCIO) */}
+        {step === 10 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Movimento</span>
@@ -1570,7 +2013,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(8)}
+                onClick={() => goToStep(9)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1582,7 +2025,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Selecione sua frequência atual de exercício.');
                     return;
                   }
-                  goToStep(10);
+                  goToStep(11);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1592,8 +2035,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 10 — 71% */}
-        {step === 10 && (
+        {/* ETAPA 11 — 78% (TENTATIVAS ANTERIORES) */}
+        {step === 11 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Sua história</span>
@@ -1635,7 +2078,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(9)}
+                onClick={() => goToStep(10)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1647,7 +2090,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Selecione uma das opções acima para continuar.');
                     return;
                   }
-                  goToStep(11);
+                  goToStep(12);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1657,8 +2100,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 11 — 78% */}
-        {step === 11 && (
+        {/* ETAPA 12 — 86% (MAIOR DIFICULDADE) */}
+        {step === 12 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">O que mais pesa na prática</span>
@@ -1704,7 +2147,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(10)}
+                onClick={() => goToStep(11)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1716,7 +2159,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Escolha o ponto que mais dificulta seu emagrecimento hoje.');
                     return;
                   }
-                  goToStep(12);
+                  const chosen = DIFFICULTY_OPTIONS.find(o => o.label === difficultyChoice);
+                  goToStep(13, { freePrimaryBarrier: chosen?.barrier || formData.freePrimaryBarrier });
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1726,8 +2170,8 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 12 — 86% */}
-        {step === 12 && (
+        {/* ETAPA 13 — 93% (ÁGUA) */}
+        {step === 13 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">Hidratação</span>
@@ -1767,7 +2211,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goToStep(11)}
+                onClick={() => goToStep(12)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1779,7 +2223,7 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
                     setStepError('Selecione quanto de água você costuma beber por dia.');
                     return;
                   }
-                  goToStep(13);
+                  goToStep(14);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
               >
@@ -1789,11 +2233,11 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 13 — 93% (SEGURANÇA + REGRA EXPLÍCITA DE GESTAÇÃO) */}
-        {step === 13 && (
+        {/* ETAPA 14 — 100% (SEGURANÇA + GERAR ANÁLISE GRATUITA) */}
+        {step === 14 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#03422A]">Segurança</span>
+              <span className="text-xs font-semibold text-[#03422A]">Última etapa · Segurança</span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
                 Existe alguma condição que precisamos considerar?
               </h2>
@@ -1831,90 +2275,10 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
               </p>
             )}
 
-            <div className="pt-2 flex items-center justify-between">
-              <button
-                type="button"
-                onClick={() => goToStep(12)}
-                className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
-              >
-                Voltar
-              </button>
-              <button
-                type="button"
-                onClick={applySafetyAndContinue}
-                className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
-              >
-                Continuar
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* ETAPA 14 — 100% (WHATSAPP + E-MAIL) */}
-        {step === 14 && (
-          <div className="space-y-5">
-            <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#03422A]">Seu Mapeamento está quase pronto</span>
-              <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
-                Para onde devemos enviar seu Mapeamento?
-              </h2>
-              <p className="text-sm text-stone-600">
-                Informe seu WhatsApp com DDD e seu melhor e-mail para liberar sua análise completa gratuita e o download em PDF.
-              </p>
-            </div>
-
-            <div className="space-y-4">
-              <label className="block space-y-1.5">
-                <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
-                  <MessageCircle className="w-3.5 h-3.5 text-[#03422A]" />
-                  <span>WhatsApp com DDD</span>
-                </span>
-                <input
-                  type="tel"
-                  inputMode="tel"
-                  value={whatsappStr}
-                  onChange={e => {
-                    const formatted = formatWhatsappMask(e.target.value);
-                    setStepError(null);
-                    setWhatsappStr(formatted);
-                    setFormData(prev => ({ ...prev, whatsapp: formatted }));
-                  }}
-                  placeholder="(11) 99999-9999"
-                  className="w-full px-4 py-3.5 rounded-xl border border-stone-200 text-sm tabular-nums text-stone-900 focus:outline-none focus:border-[#03422A]"
-                />
-              </label>
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-semibold text-stone-800 flex items-center gap-1.5">
-                  <Mail className="w-3.5 h-3.5 text-[#03422A]" />
-                  <span>Seu melhor e-mail</span>
-                </span>
-                <input
-                  type="email"
-                  value={emailStr}
-                  onChange={e => {
-                    const val = e.target.value;
-                    setStepError(null);
-                    setEmailStr(val);
-                    setFormData(prev => ({ ...prev, email: val.trim() }));
-                  }}
-                  placeholder="voce@exemplo.com"
-                  className="w-full px-4 py-3.5 rounded-xl border border-stone-200 text-sm text-stone-900 focus:outline-none focus:border-[#03422A]"
-                />
-              </label>
-            </div>
-
-            {stepError && (
-              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>{stepError}</span>
-              </p>
-            )}
-
             <div className="p-4 rounded-xl bg-[#03422A]/5 border border-[#03422A]/20 text-xs space-y-1">
               <p className="font-semibold text-[#03422A]">Tudo pronto para calcular sua estimativa.</p>
               <p className="text-stone-600 leading-relaxed">
-                Vamos cruzar idade, altura, peso, meta, nível de atividade e hidratação para gerar sua análise gratuita com PDF para baixar.
+                Vamos cruzar idade, altura, peso, meta, nível de atividade e hidratação para gerar sua análise gratuita com PDF para baixar — e enviar uma cópia para <strong>{emailStr || formData.email}</strong>.
               </p>
             </div>
 
@@ -1929,17 +2293,13 @@ export const FreeAssessmentInteractive: React.FC<FreeAssessmentInteractiveProps>
               <button
                 type="button"
                 disabled={isSubmitting}
-                onClick={handleStep14Submit}
+                onClick={() => void applySafetyAndSubmit()}
                 className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold uppercase tracking-wide flex items-center gap-2 disabled:opacity-60"
               >
                 <FileText className="w-4 h-4" />
                 <span>{isSubmitting ? 'Gerando análise...' : 'VER MINHA ANÁLISE GRATUITA'}</span>
               </button>
             </div>
-
-            <p className="text-[11px] text-stone-500 leading-relaxed">
-              Seus dados são usados exclusivamente para personalizar seu Mapeamento Nutricional e enviar uma cópia do seu resultado.
-            </p>
           </div>
         )}
       </div>
@@ -1976,6 +2336,367 @@ interface AppliedCouponState {
   finalTotalBrl: number;
 }
 
+interface ProjectionMilestone {
+  label: string;
+  sublabel: string;
+  weightKg: number;
+}
+
+const WeightLossProjectionChart: React.FC<{
+  currentWeightKg: number;
+  targetWeightKg: number;
+  kgToLose: number;
+  dailyDeficitKcal: number;
+  deficitPercent: number;
+  estimatedDietKcal: number;
+  initialFluidLossKg: number;
+  monthlyFatLossKg: number;
+  subsequentMonthlyLossKg: number;
+  firstMonthLossKg: number;
+  estimatedMonthsToGoal: number;
+  evaluationsMin: number;
+  evaluationsMax: number;
+  idealWaterMl: number;
+}> = ({
+  currentWeightKg,
+  targetWeightKg,
+  kgToLose,
+  dailyDeficitKcal,
+  deficitPercent,
+  estimatedDietKcal,
+  initialFluidLossKg,
+  monthlyFatLossKg,
+  subsequentMonthlyLossKg,
+  firstMonthLossKg,
+  estimatedMonthsToGoal,
+  evaluationsMin,
+  evaluationsMax,
+  idealWaterMl
+}) => {
+  const isLossGoal = kgToLose > 0.4;
+  const totalMonths = isLossGoal ? Math.max(1, estimatedMonthsToGoal) : 2;
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+
+  const weightAfterMonth1 = round1(Math.max(targetWeightKg, currentWeightKg - firstMonthLossKg));
+
+  let milestones: ProjectionMilestone[];
+  if (!isLossGoal) {
+    milestones = [
+      { label: 'Hoje', sublabel: 'Início', weightKg: round1(currentWeightKg) },
+      { label: '30 dias', sublabel: 'Proteína ajustada', weightKg: round1(currentWeightKg) },
+      { label: '60 dias', sublabel: 'Mais massa magra', weightKg: round1(targetWeightKg) },
+      { label: '90 dias', sublabel: 'Composição estável', weightKg: round1(targetWeightKg) }
+    ];
+  } else if (totalMonths <= 1) {
+    milestones = [
+      { label: 'Hoje', sublabel: 'Ponto de partida', weightKg: round1(currentWeightKg) },
+      {
+        label: '10 dias',
+        sublabel: 'Desinchaço inicial',
+        weightKg: round1(Math.max(targetWeightKg, currentWeightKg - Math.max(initialFluidLossKg * 0.75, kgToLose * 0.35)))
+      },
+      {
+        label: '20 dias',
+        sublabel: 'Queima de gordura',
+        weightKg: round1(Math.max(targetWeightKg, currentWeightKg - kgToLose * 0.72))
+      },
+      { label: '30 dias', sublabel: 'Peso-meta', weightKg: round1(targetWeightKg) }
+    ];
+  } else if (totalMonths === 2) {
+    milestones = [
+      { label: 'Hoje', sublabel: 'Ponto de partida', weightKg: round1(currentWeightKg) },
+      {
+        label: '15 dias',
+        sublabel: 'Desinchaço inicial',
+        weightKg: round1(Math.max(targetWeightKg, currentWeightKg - firstMonthLossKg * 0.55))
+      },
+      { label: '30 dias', sublabel: '1º ciclo (-' + firstMonthLossKg + ' kg)', weightKg: weightAfterMonth1 },
+      { label: '~2 meses', sublabel: 'Peso-meta', weightKg: round1(targetWeightKg) }
+    ];
+  } else {
+    const midMonth = Math.max(2, Math.min(totalMonths - 1, Math.round(totalMonths * 0.58)));
+    const midWeight = round1(
+      Math.max(
+        targetWeightKg + 0.4,
+        weightAfterMonth1 - (midMonth - 1) * subsequentMonthlyLossKg
+      )
+    );
+    milestones = [
+      { label: 'Hoje', sublabel: 'Ponto de partida', weightKg: round1(currentWeightKg) },
+      { label: '30 dias', sublabel: 'Gordura + desinchaço', weightKg: weightAfterMonth1 },
+      { label: `${midMonth} meses`, sublabel: 'Consolidação', weightKg: midWeight },
+      { label: `~${totalMonths} meses`, sublabel: 'Peso-meta', weightKg: round1(targetWeightKg) }
+    ];
+  }
+
+  // Coordenadas SVG (640 x 218)
+  const xs = [68, 240, 412, 576];
+  const minW = Math.min(currentWeightKg, targetWeightKg) - (isLossGoal ? Math.max(1.2, kgToLose * 0.14) : 2.5);
+  const maxW = Math.max(currentWeightKg, targetWeightKg) + (isLossGoal ? Math.max(1.8, kgToLose * 0.22) : 2.5);
+  const spanW = Math.max(1, maxW - minW);
+  const topY = 36;
+  const bottomY = 166;
+  const toY = (w: number) => topY + ((maxW - w) / spanW) * (bottomY - topY);
+
+  const planPoints = milestones.map((m, idx) => ({
+    x: xs[idx],
+    y: toY(m.weightKg),
+    milestone: m
+  }));
+
+  // Curva de "tentando no improviso (efeito sanfona)" para contraste visual educativo
+  const yoYoWeights = isLossGoal
+    ? [
+        currentWeightKg,
+        round1(currentWeightKg - Math.min(kgToLose * 0.22, 1.8)),
+        round1(currentWeightKg + Math.min(1.1, kgToLose * 0.08)),
+        round1(currentWeightKg + Math.min(0.6, kgToLose * 0.05))
+      ]
+    : [currentWeightKg, round1(currentWeightKg - 1.2), round1(currentWeightKg + 1.1), round1(currentWeightKg + 0.5)];
+
+  const yoYoPoints = yoYoWeights.map((w, idx) => ({
+    x: xs[idx],
+    y: toY(w)
+  }));
+
+  const buildSmoothPath = (pts: { x: number; y: number }[]) => {
+    if (pts.length < 2) return '';
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      const cx = (p0.x + p1.x) / 2;
+      d += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
+    }
+    return d;
+  };
+
+  const planPath = buildSmoothPath(planPoints);
+  const areaPath = `${planPath} L ${planPoints[planPoints.length - 1].x} ${bottomY} L ${planPoints[0].x} ${bottomY} Z`;
+  const yoYoPath = buildSmoothPath(yoYoPoints);
+
+  return (
+    <div className="rounded-2xl bg-[#F9F8F4] border border-stone-200 p-5 sm:p-6 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div className="space-y-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-[#03422A] flex items-center gap-1.5">
+            <TrendingDown className="w-3.5 h-3.5 text-[#73AF04]" />
+            <span>Projeção Personalizada de Evolução · Restrição Calibrada (-{deficitPercent}%)</span>
+          </span>
+          <h3 className="text-lg sm:text-xl font-serif font-semibold text-stone-900">
+            {isLossGoal
+              ? `Sua rota estimada de ${round1(currentWeightKg)} kg até ${round1(targetWeightKg)} kg (-${round1(kgToLose)} kg)`
+              : `Estabilidade e recomposição corporal em torno de ${round1(targetWeightKg)} kg`}
+          </h3>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-medium text-stone-600">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 bg-[#03422A] inline-block" />
+            <span>Com Plano EmagreSLIM (~{estimatedDietKcal} kcal/dia)</span>
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-3 h-0.5 border-t-2 border-dashed border-rose-400 inline-block" />
+            <span>Sem método (efeito sanfona)</span>
+          </span>
+        </div>
+      </div>
+
+      {/* Gráfico SVG Responsivo */}
+      <div className="w-full overflow-x-auto">
+        <svg
+          viewBox="0 0 640 218"
+          className="w-full min-w-[480px] h-auto"
+          role="img"
+          aria-label="Projeção estimada de emagrecimento com o método EmagreSLIM"
+        >
+          <defs>
+            <linearGradient id="emagreslimAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#73AF04" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#03422A" stopOpacity="0.01" />
+            </linearGradient>
+            <linearGradient id="emagreslimStrokeGrad" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stopColor="#03422A" />
+              <stop offset="100%" stopColor="#73AF04" />
+            </linearGradient>
+          </defs>
+
+          {/* Linhas horizontais de grade */}
+          {[42, 84, 126, 166].map(y => (
+            <line
+              key={y}
+              x1="36"
+              y1={y}
+              x2="608"
+              y2={y}
+              stroke="#E7E5E4"
+              strokeWidth="1"
+            />
+          ))}
+
+          {/* Área preenchida sob a curva EmagreSLIM */}
+          <path d={areaPath} fill="url(#emagreslimAreaGrad)" />
+
+          {/* Curva pontilhada: efeito sanfona */}
+          <path
+            d={yoYoPath}
+            fill="none"
+            stroke="#FB7185"
+            strokeWidth="2"
+            strokeDasharray="6 5"
+            strokeLinecap="round"
+          />
+          <text
+            x={yoYoPoints[3].x - 4}
+            y={Math.max(18, yoYoPoints[3].y - 10)}
+            textAnchor="end"
+            fill="#BE123C"
+            fontSize="10.5"
+            fontWeight="600"
+          >
+            Improviso / efeito sanfona
+          </text>
+
+          {/* Curva principal: Plano EmagreSLIM */}
+          <path
+            d={planPath}
+            fill="none"
+            stroke="url(#emagreslimStrokeGrad)"
+            strokeWidth="3.2"
+            strokeLinecap="round"
+          />
+
+          {/* Marcos e rótulos */}
+          {planPoints.map((pt, idx) => {
+            const isLast = idx === planPoints.length - 1;
+            const labelY = isLast ? pt.y - 14 : idx === 0 ? pt.y - 14 : pt.y + 20;
+            return (
+              <g key={pt.milestone.label}>
+                <line
+                  x1={pt.x}
+                  y1={pt.y}
+                  x2={pt.x}
+                  y2={bottomY}
+                  stroke="#D6D3D1"
+                  strokeWidth="1"
+                  strokeDasharray="2 3"
+                />
+                <circle
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={isLast ? 7 : 5}
+                  fill={isLast ? '#73AF04' : '#03422A'}
+                  stroke="#FFFFFF"
+                  strokeWidth="2.5"
+                />
+                <text
+                  x={pt.x}
+                  y={Math.max(16, Math.min(156, labelY))}
+                  textAnchor="middle"
+                  fill={isLast ? '#03422A' : '#1C1917'}
+                  fontSize={isLast ? '13' : '11.5'}
+                  fontWeight="700"
+                >
+                  {pt.milestone.weightKg} kg
+                </text>
+                <text
+                  x={pt.x}
+                  y={186}
+                  textAnchor="middle"
+                  fill="#1C1917"
+                  fontSize="11.5"
+                  fontWeight="700"
+                >
+                  {pt.milestone.label}
+                </text>
+                <text
+                  x={pt.x}
+                  y={202}
+                  textAnchor="middle"
+                  fill="#78716C"
+                  fontSize="10"
+                >
+                  {pt.milestone.sublabel}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+
+      {/* 3 Marcos 100% sincronizados com o gráfico */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+        <div className="p-3.5 rounded-xl bg-white border border-stone-200">
+          <p className="text-[11px] font-medium text-stone-500">Primeiros 30 dias (estimativa)</p>
+          <p className="text-sm font-semibold text-[#03422A] mt-0.5 tabular-nums">
+            {isLossGoal
+              ? `~${firstMonthLossKg} kg a menos (${round1(currentWeightKg)} → ${weightAfterMonth1} kg)`
+              : 'Estabilização da fome e energia diária'}
+          </p>
+          {isLossGoal && (
+            <p className="text-[11px] text-stone-500 mt-0.5 tabular-nums">
+              ~{monthlyFatLossKg} kg de gordura + ~{initialFluidLossKg} kg de desinchaço/líquidos
+            </p>
+          )}
+        </div>
+        <div className="p-3.5 rounded-xl bg-white border border-stone-200">
+          <p className="text-[11px] font-medium text-stone-500">Ritmo e ciclos até a meta</p>
+          <p className="text-sm font-semibold text-stone-900 mt-0.5 tabular-nums">
+            {isLossGoal
+              ? `~${totalMonths} ${totalMonths === 1 ? 'mês' : 'meses'} · ${evaluationsMin} a ${evaluationsMax} ciclos`
+              : '1 ciclo de ajuste + manutenção'}
+          </p>
+          {isLossGoal && (
+            <p className="text-[11px] text-stone-500 mt-0.5 tabular-nums">
+              Média de ~{subsequentMonthlyLossKg} kg/mês nos meses seguintes
+            </p>
+          )}
+        </div>
+        <div className="p-3.5 rounded-xl bg-white border border-stone-200">
+          <p className="text-[11px] font-medium text-stone-500">Por que você não passa fome?</p>
+          <p className="text-sm font-semibold text-stone-900 mt-0.5 tabular-nums">
+            Déficit de -{deficitPercent}% (~{dailyDeficitKcal} kcal/dia) com alto volume
+          </p>
+          <p className="text-[11px] text-stone-500 mt-0.5 tabular-nums">
+            Alta proteína + micronutrientes + {(idealWaterMl / 1000).toFixed(1)} L/dia de água
+          </p>
+        </div>
+      </div>
+
+      {/* Base científica sobre resposta inicial rápida e adesão */}
+      <div className="p-4 rounded-xl bg-white border border-[#03422A]/20 space-y-1.5">
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-[#03422A]">
+          Por que buscamos resultado visível já nos primeiros 30 dias? (Base Científica)
+        </p>
+        <p className="text-xs text-stone-700 leading-relaxed">
+          Um dos maiores motivos de abandono de dietas é passar semanas se esforçando sem ver a balança mexer. Estudos clínicos robustos — incluindo <strong>Purcell et al. (<em>The Lancet Diabetes &amp; Endocrinology</em>, 2014)</strong>, no qual <strong>81% atingiram a meta</strong> com resposta inicial mais rápida contra <strong>50%</strong> no protocolo lento (sem maior reganho em 3 anos), e <strong>Nackers et al. (<em>Int. J. Behav. Med.</em>, 2010)</strong> — demonstram que ver resultado já no 1º mês reduz desistência e melhora os resultados em longo prazo.
+        </p>
+        <p className="text-[11px] text-stone-500 leading-relaxed">
+          No EmagreSLIM, atingimos esse ritmo com segurança clínica combinando déficit calibrado (-{deficitPercent}%), alto volume de folhas/legumes/frutas, alta densidade de micronutrientes, proteína elevada (1,6 a 2,2 g/kg) e piso calórico protegido (NICE NG246). Resultados individuais variam conforme adesão, sono e rotina.
+        </p>
+      </div>
+    </div>
+  );
+};
+
+const OFFER_FAQ_ITEMS = [
+  {
+    q: 'Vou precisar comprar alimentos caros ou difíceis de achar?',
+    a: 'Não. O cardápio respeita a alimentação brasileira do dia a dia (arroz, feijão, pão, ovo, frango, carnes magras, frutas e legumes comuns) e traz lista completa de substituições para adaptar ao que você tem em casa.'
+  },
+  {
+    q: 'Tem mensalidade ou cobrança automática no cartão?',
+    a: 'Não. O valor de R$ 67,90 é pagamento único, sem assinatura escondida. Você só investe novamente se, no futuro, quiser fazer uma nova reavaliação de ciclo para recalibrar suas porções conforme o novo peso.'
+  },
+  {
+    q: 'Em quanto tempo recebo minha dieta depois do pagamento?',
+    a: 'Assim que o Mercado Pago confirma o Pix ou cartão, você já cai direto na etapa rápida de preferências alimentares (~2 minutos, sem repetir perguntas) e baixa na hora o Plano Completo e a Dieta Resumida de 1 Folha. Se houver condição clínica ou bariátrica, um nutricionista revisa em até 24h.'
+  },
+  {
+    q: 'E se eu não me adaptar ou perder o arquivo depois?',
+    a: 'Você conta com garantia legal incondicional de 7 dias (CDC). Além disso, seus PDFs ficam salvos na sua Área do Cliente (/cliente) para consultar ou baixar novamente quantas vezes precisar.'
+  }
+];
+
 export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
   formData,
   onApproveCheckout,
@@ -1990,6 +2711,9 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
   const [couponError, setCouponError] = useState<string | null>(null);
   const [couponLoading, setCouponLoading] = useState(false);
   const [adminEnableAffiliate, setAdminEnableAffiliate] = useState(true);
+  const [showDetailedFreeGuide, setShowDetailedFreeGuide] = useState(false);
+  const [activePreviewTab, setActivePreviewTab] = useState<'cardapio' | 'geladeira' | 'portal'>('cardapio');
+  const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
   const offerTrackedRef = React.useRef(false);
 
   useEffect(() => {
@@ -1998,6 +2722,7 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
     onTrackGtm?.('view_offer', { base_amount_brl: PLAN_PRICE_BRL });
   }, [onTrackGtm]);
 
+  const firstName = (formData.memberName || 'Você').trim().split(/\s+/)[0] || 'Você';
   const barrier = BARRIER_EXPLANATIONS[formData.freePrimaryBarrier] || BARRIER_EXPLANATIONS.fome_noturna_tarde;
   const analysis = computeFreeMappingAnalysis(formData);
   const baseTotalBrl = includeChaFit21D
@@ -2069,8 +2794,21 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
       : 'Continue fracionando seus copos de água nos 4 períodos do dia para manter saciedade e intestino regular.'
   ];
 
+  // Estimativa proporcional meramente ilustrativa para a prévia visual do plano
+  const kcalScale = Math.max(0.78, Math.min(1.35, analysis.estimatedDietKcal / 1700));
+  const previewFruitGrams = Math.round((155 * kcalScale) / 5) * 5;
+  const previewBreadGrams = Math.round((50 * kcalScale) / 5) * 5;
+  const previewRiceGrams = Math.round((130 * kcalScale) / 5) * 5;
+  const previewBeansGrams = Math.round((85 * kcalScale) / 5) * 5;
+  const previewMeatGrams = Math.round((140 * kcalScale) / 5) * 5;
+
   const handleDownloadFreePdf = () => {
     exportFreeMappingPdf(formData, analysis, barrier.title, barrier.text);
+  };
+
+  const handleScrollToOffer = () => {
+    onTrackGtm?.('scroll_to_offer', { base_amount_brl: PLAN_PRICE_BRL });
+    document.getElementById('oferta-plano-completo')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const handleToggleOrderBump = () => {
@@ -2088,255 +2826,615 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
 
   return (
     <section className="space-y-8">
-      {/* BLOCO 1 — VALOR REAL ANTES DE VENDER */}
-      <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 space-y-8">
-        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-stone-200 pb-6">
-          <div className="space-y-2">
-            <span className="text-xs font-semibold text-[#03422A]">
-              Mapeamento Inicial Gratuito · Análise Completa das Suas Respostas
-            </span>
-            <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
-              {formData.memberName}, aqui está o retrato do seu ponto de partida e caminho até os {formData.targetWeightKg} kg
+      {/* BLOCO 1 — DIAGNÓSTICO PERSONALIZADO + PROJEÇÃO VISUAL DE EMAGRECIMENTO */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 space-y-7">
+        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5 border-b border-stone-200 pb-6">
+          <div className="space-y-2 max-w-2xl">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#03422A]">
+              Diagnóstico Concluído · {formData.weightKg} kg → {formData.targetWeightKg} kg
+            </p>
+            <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900 leading-tight text-balance">
+              {analysis.kgToLose > 0
+                ? `${firstName}, seu corpo precisa de ~${analysis.estimatedDietKcal} kcal/dia para eliminar ${analysis.kgToLose} kg sem efeito sanfona`
+                : `${firstName}, sua faixa de ~${analysis.estimatedDietKcal} kcal/dia está pronta para definição e manutenção`}
             </h2>
-            <p className="text-xs text-stone-500">
-              Cópia vinculada a <strong className="text-stone-800">{formData.email}</strong>
+            <p className="text-xs sm:text-sm text-stone-600 leading-relaxed">
+              Seu ponto de partida já foi calculado e vinculado a <strong className="text-stone-800">{formData.email}</strong>
               {formData.whatsapp ? (
                 <>
                   {' '}
                   · WhatsApp <strong className="text-stone-800">{formData.whatsapp}</strong>
                 </>
               ) : null}
+              . Veja abaixo sua projeção real e o passo seguinte para transformar esses números em cardápio pronto.
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={handleDownloadFreePdf}
-            className="px-5 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold flex items-center justify-center gap-2 shrink-0"
-          >
-            <Download className="w-4 h-4" />
-            <span>Baixar Análise Gratuita (PDF)</span>
-          </button>
+          <div className="flex flex-col sm:flex-row lg:flex-col gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleScrollToOffer}
+              className="px-5 py-3.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <span>Montar meu Plano Completo</span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadFreePdf}
+              className="px-5 py-2.5 rounded-xl border border-stone-300 text-stone-700 hover:border-[#03422A] hover:text-[#03422A] text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>Baixar Diagnóstico Grátis (PDF)</span>
+            </button>
+          </div>
         </div>
 
-        {/* 1. ESTIMATIVA DE DIETA + QUANTIDADE DE AVALIAÇÕES (CONSULTAS DE AJUSTE) */}
-        <div className="space-y-4">
-          <div className="flex items-center gap-2 text-sm font-semibold text-stone-900">
-            <Flame className="w-4 h-4 text-[#03422A]" />
-            <h3>1. Estimativa de Dieta Segura e Ciclo de Avaliações Até Sua Meta</h3>
+        {/* 4 MÉTRICAS-CHAVE DO DIAGNÓSTICO */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
+            <span className="text-[11px] font-medium text-stone-500">Objetivo de Peso</span>
+            <p className="text-lg sm:text-xl font-serif font-semibold text-stone-900 tabular-nums">
+              {formData.weightKg} → {formData.targetWeightKg} kg
+            </p>
+            <p className="text-xs text-stone-600 tabular-nums">
+              IMC {analysis.bmi} → {analysis.targetBmi}
+              {analysis.kgToLose > 0 ? ` (-${analysis.kgToLose} kg)` : ''}
+            </p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
-              <span className="text-[11px] font-medium text-stone-500">Seu Ponto de Partida</span>
-              <p className="text-xl font-serif font-semibold text-stone-900 tabular-nums">
-                {formData.weightKg} kg → {formData.targetWeightKg} kg
-              </p>
-              <p className="text-xs text-stone-600 tabular-nums">
-                IMC {analysis.bmi} → {analysis.targetBmi} kg/m²
-                {analysis.kgToLose > 0 ? ` (-${analysis.kgToLose} kg)` : ''}
-              </p>
-            </div>
+          <div className="p-4 rounded-xl bg-[#03422A]/[0.04] border border-[#03422A]/25 space-y-1">
+            <span className="text-[11px] font-semibold text-[#03422A] flex items-center gap-1">
+              <Flame className="w-3.5 h-3.5" />
+              <span>Meta Diária Segura</span>
+            </span>
+            <p className="text-lg sm:text-xl font-serif font-semibold text-[#03422A] tabular-nums">
+              ~{analysis.estimatedDietKcal} kcal
+            </p>
+            <p className="text-xs text-stone-700 tabular-nums">
+              Gasto ~{analysis.tdeeKcal} · Basal ~{analysis.bmrKcal}
+            </p>
+          </div>
 
-            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
-              <span className="text-[11px] font-medium text-stone-500">Gasto Energético Estimado</span>
-              <p className="text-xl font-serif font-semibold text-stone-900 tabular-nums">
-                ~{analysis.tdeeKcal} kcal/dia
-              </p>
-              <p className="text-xs text-stone-600 tabular-nums">
-                Basal (Mifflin): ~{analysis.bmrKcal} kcal/dia
-              </p>
-            </div>
+          <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
+            <span className="text-[11px] font-medium text-stone-500 flex items-center gap-1">
+              <Droplets className="w-3.5 h-3.5 text-sky-700" />
+              <span>Hidratação Ideal</span>
+            </span>
+            <p className="text-lg sm:text-xl font-serif font-semibold text-stone-900 tabular-nums">
+              {(analysis.idealWaterMl / 1000).toFixed(1)} L/dia
+            </p>
+            <p className="text-xs text-stone-600 tabular-nums">
+              {analysis.idealWaterCups} copos de 250 ml
+              {analysis.waterGapMl > 0 ? ` (+${analysis.waterGapMl} ml)` : ''}
+            </p>
+          </div>
 
-            <div className="p-4 rounded-xl bg-[#03422A]/5 border border-[#03422A]/25 space-y-1">
-              <span className="text-[11px] font-semibold text-[#03422A]">Dieta Estimada Para Reduzir</span>
-              <p className="text-xl font-serif font-semibold text-[#03422A] tabular-nums">
-                ~{analysis.estimatedDietKcal} kcal/dia
-              </p>
-              <p className="text-xs text-stone-700 tabular-nums">
-                Déficit moderado (~{analysis.dailyDeficitKcal} kcal/dia, sem cortes extremos)
-              </p>
-            </div>
+          <div className="p-4 rounded-xl bg-[#03422A]/[0.04] border border-[#03422A]/25 space-y-1">
+            <span className="text-[11px] font-semibold text-[#03422A] flex items-center gap-1">
+              <CalendarClock className="w-3.5 h-3.5" />
+              <span>Ciclos Até a Meta</span>
+            </span>
+            <p className="text-lg sm:text-xl font-serif font-semibold text-[#03422A] tabular-nums">
+              {analysis.kgToLose > 0
+                ? `${analysis.estimatedEvaluationsMin} a ${analysis.estimatedEvaluationsMax} ciclos`
+                : '1 ciclo'}
+            </p>
+            <p className="text-xs text-stone-700">
+              {analysis.kgToLose > 0 ? 'Ajustes conforme o peso baixa' : 'Manutenção e massa magra'}
+            </p>
+          </div>
+        </div>
 
-            <div className="p-4 rounded-xl bg-[#03422A]/5 border border-[#03422A]/25 space-y-1">
-              <span className="text-[11px] font-semibold text-[#03422A] flex items-center gap-1">
-                <CalendarClock className="w-3.5 h-3.5" />
-                <span>Avaliações Até a Meta</span>
+        {/* GRÁFICO PERSONALIZADO DE PROJEÇÃO DE EMAGRECIMENTO */}
+        <WeightLossProjectionChart
+          currentWeightKg={formData.weightKg}
+          targetWeightKg={formData.targetWeightKg}
+          kgToLose={analysis.kgToLose}
+          dailyDeficitKcal={analysis.dailyDeficitKcal}
+          deficitPercent={analysis.deficitPercent}
+          estimatedDietKcal={analysis.estimatedDietKcal}
+          initialFluidLossKg={analysis.initialFluidLossKg}
+          monthlyFatLossKg={analysis.monthlyFatLossKg}
+          subsequentMonthlyLossKg={analysis.subsequentMonthlyLossKg}
+          firstMonthLossKg={analysis.firstMonthLossKg}
+          estimatedMonthsToGoal={analysis.estimatedMonthsToGoal}
+          evaluationsMin={analysis.estimatedEvaluationsMin}
+          evaluationsMax={analysis.estimatedEvaluationsMax}
+          idealWaterMl={analysis.idealWaterMl}
+        />
+
+        {analysis.hasClinicalFlags && (
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed flex items-start gap-2.5">
+            <UserCheck className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+            <p>
+              <strong>Segurança clínica ativada para o seu perfil:</strong> como você informou condição de saúde ou histórico bariátrico, ao liberar o plano completo suas porções e estratégia passam por revisão obrigatória de um nutricionista em até 24h antes da entrega final.
+            </p>
+          </div>
+        )}
+
+        {/* RESUMO RÁPIDO DO DIAGNÓSTICO GRATUITO (BARREIRA + MOVIMENTO + DETALHES EXPANSÍVEIS) */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-[#03422A]">
+              Principal Barreira Identificada
+            </span>
+            <h4 className="text-base font-serif font-semibold text-stone-900">{barrier.title}</h4>
+            <p className="text-xs text-stone-600 leading-relaxed">{barrier.text}</p>
+          </div>
+
+          <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-[#03422A] flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5" />
+              <span>Estratégia de Movimento e Proteína</span>
+            </span>
+            <h4 className="text-base font-serif font-semibold text-stone-900">
+              {analysis.exerciseRecommendationTitle}
+            </h4>
+            <p className="text-xs text-stone-600 leading-relaxed">{analysis.exerciseRecommendationDetail}</p>
+          </div>
+        </div>
+
+        {/* DETALHAMENTO EXPANSÍVEL DA ÁGUA + 3 DICAS PRÁTICAS */}
+        <div className="border-t border-stone-200 pt-4">
+          <button
+            type="button"
+            onClick={() => setShowDetailedFreeGuide(prev => !prev)}
+            className="w-full flex items-center justify-between gap-3 text-left py-1 text-xs sm:text-sm font-semibold text-stone-800 hover:text-[#03422A] transition-colors"
+          >
+            <span className="flex items-center gap-2">
+              <Droplets className="w-4 h-4 text-sky-700 shrink-0" />
+              <span>
+                Ver divisão dos {(analysis.idealWaterMl / 1000).toFixed(1)} L de água por período e 3 ajustes práticos para esta semana
               </span>
-              {analysis.kgToLose > 0 ? (
-                <>
-                  <p className="text-xl font-serif font-semibold text-[#03422A] tabular-nums">
-                    {analysis.estimatedEvaluationsMin} a {analysis.estimatedEvaluationsMax} avaliações
-                  </p>
-                  <p className="text-xs text-stone-700 leading-snug">
-                    Ciclos de ajuste alimentar no EmagreSLIM para recalibrar porções e manter evolução
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="text-xl font-serif font-semibold text-[#03422A]">1 avaliação</p>
-                  <p className="text-xs text-stone-700">Ajuste de manutenção e preservação de massa magra.</p>
-                </>
-              )}
-            </div>
-          </div>
+            </span>
+            {showDetailedFreeGuide ? (
+              <ChevronUp className="w-4 h-4 text-stone-500 shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-stone-500 shrink-0" />
+            )}
+          </button>
 
-          {analysis.hasClinicalFlags && (
-            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed">
-              <strong>Atenção clínica aplicada às suas respostas:</strong> como você informou condição de saúde ou histórico bariátrico, essa faixa calórica é apenas uma estimativa educativa — no plano completo ela passa por revisão obrigatória de um nutricionista em até 24h.
+          {showDetailedFreeGuide && (
+            <div className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                {waterPeriods.map(p => (
+                  <div key={p.label} className="p-3 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                    <span className="text-xs font-semibold text-stone-800 block">{p.label}</span>
+                    <WaterCupIllustration cupsCount={p.cups} mlAmount={p.ml} />
+                  </div>
+                ))}
+              </div>
+              <ul className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-stone-700">
+                {practicalTips.map((tip, idx) => (
+                  <li
+                    key={idx}
+                    className="flex items-start gap-2.5 p-3.5 rounded-xl bg-[#F9F8F4] border border-stone-200"
+                  >
+                    <CheckCircle2 className="w-4 h-4 text-[#03422A] shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{tip}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="text-[11px] text-stone-500 leading-relaxed">
+                <strong>Nota clínica:</strong> esta análise gratuita organiza sua estimativa metabólica, ciclos de ajuste, hidratação e barreira de adesão. Ela não substitui consulta médica presencial.
+              </p>
             </div>
           )}
         </div>
+      </div>
 
-        {/* 2. HIDRATAÇÃO + 3. ATIVIDADE FÍSICA */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Água */}
-          <div className="p-6 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="space-y-1">
-                <span className="text-xs font-semibold text-sky-900 flex items-center gap-1.5">
-                  <Droplets className="w-4 h-4 text-sky-700" />
-                  <span>2. Recomendação Personalizada de Água</span>
+      {/* BLOCO 2 — VEJA POR DENTRO O QUE VOCÊ RECEBE AO LIBERAR O PLANO COMPLETO */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 space-y-7">
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="space-y-2 max-w-2xl">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#03422A]">
+              Por Dentro do Plano Pago · Veja Antes de Comprar
+            </p>
+            <h3 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900 leading-tight text-balance">
+              Saber suas calorias é só o começo. Veja o que você desbloqueia hoje para aplicar sem errar:
+            </h3>
+            <p className="text-sm text-stone-600 leading-relaxed">
+              Sem planilhas confusas e sem cortar comida de verdade. Ao liberar o plano completo, você recebe seus cardápios exatos, a folha resumida para a geladeira e todas as trocas equivalentes.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleScrollToOffer}
+            className="text-xs font-semibold text-[#03422A] hover:underline inline-flex items-center gap-1.5 shrink-0"
+          >
+            <span>Ir direto para a oferta ({formatBrl(PLAN_PRICE_BRL)})</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* SELETOR DE PRÉVIA INTERATIVA */}
+        <div className="flex flex-wrap gap-2 border-b border-stone-200 pb-4">
+          {[
+            { id: 'cardapio' as const, label: '1. Cardápio Completo + Trocas', icon: Utensils },
+            { id: 'geladeira' as const, label: '2. Dieta Resumida (1 Folha p/ Geladeira)', icon: FileText },
+            { id: 'portal' as const, label: '3. Relatório PAN + Área do Cliente', icon: ShieldCheck }
+          ].map(tab => {
+            const Icon = tab.icon;
+            const active = activePreviewTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActivePreviewTab(tab.id)}
+                className={`px-4 py-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors ${
+                  active
+                    ? 'bg-[#03422A] text-white'
+                    : 'bg-[#F9F8F4] text-stone-700 border border-stone-200 hover:border-[#03422A]/40'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* CONTEÚDO DA PRÉVIA INTERATIVA */}
+        {activePreviewTab === 'cardapio' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Mockup fiel à Fórmula de Refeição do EmagreSLIM */}
+            <div className="lg:col-span-7 rounded-2xl border border-stone-200 bg-[#F9F8F4] p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2 border-b border-stone-200 pb-3">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#03422A]">
+                    Prévia Real · Café da Manhã (~{analysis.estimatedDietKcal} kcal/dia)
+                  </p>
+                  <p className="text-sm font-serif font-semibold text-stone-900">
+                    Fórmula da Refeição — Monte Somando os Grupos
+                  </p>
+                </div>
+                <span className="text-[11px] font-semibold text-stone-500 tabular-nums">Quantidade</span>
+              </div>
+
+              <div className="space-y-2.5">
+                {[
+                  {
+                    step: '1',
+                    title: 'Carboidrato Classe 1 (Frutas)',
+                    measure: 'Ex.: ~1,5 xícara picada ou 2 frutas pequenas',
+                    qty: `~${previewFruitGrams} g`
+                  },
+                  {
+                    step: '2',
+                    title: 'Carboidrato Classe 3 (Pães / Aveia / Tapioca)',
+                    measure: 'Ex.: 1 pão francês ou 3 col. sopa aveia/tapioca',
+                    qty: `~${previewBreadGrams} g`
+                  },
+                  {
+                    step: '3',
+                    title: 'Fonte de Proteína + Gordura Boa',
+                    measure: 'Ovos (claras + gemas calibradas) ou substituto equivalente',
+                    qty: 'Calculado p/ você'
+                  }
+                ].map(row => (
+                  <div
+                    key={row.step}
+                    className="flex items-center justify-between gap-3 p-3 rounded-xl bg-white border border-stone-200"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-md bg-[#03422A] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        {row.step}
+                      </span>
+                      <div>
+                        <p className="text-xs font-semibold text-stone-900">{row.title}</p>
+                        <p className="text-[11px] text-stone-500">{row.measure}</p>
+                      </div>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-[#03422A]/5 border border-[#03422A]/20 text-xs font-bold text-[#03422A] tabular-nums shrink-0">
+                      {row.qty}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Faixas de substituição idênticas à estética do plano */}
+              <div className="space-y-2 pt-1">
+                <div className="rounded-lg overflow-hidden border border-lime-200">
+                  <div className="bg-[#65A30D] text-white text-[11px] font-semibold px-3 py-1">
+                    Frutas que você pode alternar todos os dias
+                  </div>
+                  <div className="bg-lime-50/70 px-3 py-2 text-[11px] text-stone-700">
+                    Morango, Mamão, Melão, Melancia, Laranja, Tangerina, Kiwi, Maçã, Pera, Abacaxi, Goiaba...
+                  </div>
+                </div>
+                <div className="rounded-lg overflow-hidden border border-red-200">
+                  <div className="bg-[#B91C1C] text-white text-[11px] font-semibold px-3 py-1">
+                    Carboidratos do café sem terrorismo nutricional
+                  </div>
+                  <div className="bg-red-50/60 px-3 py-2 text-[11px] text-stone-700">
+                    Pão francês, pão integral, aveia em flocos, tapioca, cuscuz de milho, banana...
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-1 text-[11px] text-stone-500">
+                <Lock className="w-3.5 h-3.5 text-[#03422A] shrink-0" />
+                <span>
+                  As quantidades exatas de todas as suas 3 a 6 refeições são liberadas assim que você escolher suas preferências.
                 </span>
-                <h4 className="text-lg font-serif font-semibold text-stone-900 tabular-nums">
-                  Meta ideal para seu peso: {(analysis.idealWaterMl / 1000).toFixed(1)} L/dia ({analysis.idealWaterCups} copos de 250 ml)
-                </h4>
               </div>
             </div>
 
-            <p className="text-xs text-stone-600 leading-relaxed tabular-nums">
-              Você relatou beber aproximadamente <strong>{analysis.currentWaterLiters} L/dia</strong>.{' '}
-              {analysis.waterGapMl > 0
-                ? `Para alcançar seus 35 ml/kg (${analysis.idealWaterMl} ml), vale acrescentar cerca de +${analysis.waterGapMl} ml ao longo do dia.`
-                : 'Seu consumo atual já está muito próximo do ideal para o seu peso!'}
-            </p>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {waterPeriods.map(p => (
-                <div key={p.label} className="p-3 rounded-lg bg-white border border-stone-200 space-y-1.5">
-                  <span className="text-xs font-semibold text-stone-800 block">{p.label}</span>
-                  <WaterCupIllustration cupsCount={p.cups} mlAmount={p.ml} />
-                </div>
-              ))}
+            {/* Pontos fortes do cardápio */}
+            <div className="lg:col-span-5 space-y-4">
+              <h4 className="text-lg font-serif font-semibold text-stone-900">
+                Por que as pessoas conseguem seguir esse cardápio por meses?
+              </h4>
+              <ul className="space-y-3 text-xs sm:text-sm text-stone-700">
+                {[
+                  {
+                    title: 'Você escolhe quantas refeições faz por dia',
+                    desc: 'De 3 a 6 refeições distribuídas na sua rotina real de trabalho, treino e horários de maior fome.'
+                  },
+                  {
+                    title: 'Arroz, feijão e pão continuam permitidos',
+                    desc: 'Sem cortar grupos inteiros. O segredo está na porção calibrada para o seu gasto energético.'
+                  },
+                  {
+                    title: 'Regra da Metade para comer fora sem balança',
+                    desc: 'Guia visual prático para montar o prato em restaurante ou viagem mantendo seu déficit.'
+                  },
+                  {
+                    title: 'Trocas ilimitadas com equivalência real (TACO/IBGE)',
+                    desc: 'Enjoou do frango ou acabou o pão? Você olha a faixa da mesma cor e troca mantendo as calorias.'
+                  }
+                ].map(item => (
+                  <li key={item.title} className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#73AF04] shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-semibold text-stone-900">{item.title}</p>
+                      <p className="text-xs text-stone-600 mt-0.5 leading-relaxed">{item.desc}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
             </div>
           </div>
+        )}
 
-          {/* Atividade Física + Barreira */}
-          <div className="space-y-4">
-            <div className="p-6 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2.5">
-              <span className="text-xs font-semibold text-[#03422A] flex items-center gap-1.5">
-                <Activity className="w-4 h-4" />
-                <span>3. Estímulo ao Movimento Para o Seu Nível Atual</span>
-              </span>
+        {activePreviewTab === 'geladeira' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Mockup da Dieta Resumida de 1 Folha */}
+            <div className="lg:col-span-7 rounded-2xl border-2 border-[#03422A]/25 bg-white shadow-sm overflow-hidden">
+              <div className="bg-[#03422A] text-white px-5 py-3.5 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-[10px] font-semibold uppercase tracking-widest text-[#A3E635]">
+                    EmagreSLIM · Dieta Resumida (1 Folha)
+                  </p>
+                  <p className="text-sm font-serif font-semibold">
+                    Plano Diário de {firstName}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[10px] text-emerald-200 uppercase">Meta de Água</p>
+                  <p className="text-sm font-bold text-[#A3E635] tabular-nums">
+                    {(analysis.idealWaterMl / 1000).toFixed(1)} L / dia
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                <div className="p-3.5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <p className="font-bold text-[#03422A] uppercase text-[11px] tracking-wide">Café da Manhã</p>
+                  <ul className="space-y-1 text-stone-700 tabular-nums">
+                    <li>• {previewFruitGrams}g de morango ou fruta escolhida</li>
+                    <li>• {previewBreadGrams}g de pão francês (1 unid.)</li>
+                    <li>• 4 claras de ovo + 2 gemas</li>
+                  </ul>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <p className="font-bold text-[#03422A] uppercase text-[11px] tracking-wide">Almoço</p>
+                  <ul className="space-y-1 text-stone-700 tabular-nums">
+                    <li>• Folhas verdes à vontade + legumes</li>
+                    <li>• {previewRiceGrams}g arroz + {previewBeansGrams}g feijão</li>
+                    <li>• {previewMeatGrams}g frango ou carne magra</li>
+                  </ul>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <p className="font-bold text-[#03422A] uppercase text-[11px] tracking-wide">Lanche da Tarde</p>
+                  <ul className="space-y-1 text-stone-700">
+                    <li>• Fruta escolhida + fonte prática de carboidrato</li>
+                    <li>• Proteína ajustada para segurar a fome noturna</li>
+                  </ul>
+                </div>
+
+                <div className="p-3.5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1.5">
+                  <p className="font-bold text-[#03422A] uppercase text-[11px] tracking-wide">Jantar</p>
+                  <ul className="space-y-1 text-stone-700">
+                    <li>• Refeição completa ou lanche proteico</li>
+                    <li>• Porções exatas na sua faixa de ~{analysis.estimatedDietKcal} kcal</li>
+                  </ul>
+                </div>
+              </div>
+
+              <div className="px-5 py-2.5 bg-stone-50 border-t border-stone-200 text-[11px] text-stone-500 text-center">
+                Em caso de dúvida ou substituição de alimentos, conferir seu Plano Completo EmagreSLIM.
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 space-y-4">
               <h4 className="text-lg font-serif font-semibold text-stone-900">
-                {analysis.exerciseRecommendationTitle}
+                Praticidade máxima: 1 única folha limpa para colar na geladeira
+              </h4>
+              <p className="text-xs sm:text-sm text-stone-600 leading-relaxed">
+                Ninguém vai colar 10 páginas de teoria na cozinha. Por isso, além do seu Plano Completo com todas as tabelas de troca, você também baixa a <strong>Dieta Resumida de 1 Folha</strong>:
+              </p>
+              <ul className="space-y-2.5 text-xs sm:text-sm text-stone-700">
+                {[
+                  'Só o que você precisa ver na hora de cozinhar: alimentos escolhidos, gramagens exatas e meta de água.',
+                  'Ovos calculados com precisão (claras + gemas separadas quando necessário para bater proteína sem excesso de gordura).',
+                  'Visual limpo, organizado e pronto para imprimir ou salvar como foto no celular.'
+                ].map(text => (
+                  <li key={text} className="flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-[#73AF04] shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{text}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {activePreviewTab === 'portal' && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2">
+              <RefreshCw className="w-5 h-5 text-[#03422A]" />
+              <h4 className="text-base font-serif font-semibold text-stone-900">
+                Área do Cliente Permanente (/cliente)
               </h4>
               <p className="text-xs text-stone-600 leading-relaxed">
-                {analysis.exerciseRecommendationDetail}
+                Perdeu o PDF no WhatsApp? Basta entrar com seu e-mail para abrir sua dieta na tela, baixar o Plano Completo e a Dieta Resumida de 1 Folha quantas vezes quiser.
               </p>
             </div>
-
-            <div className="p-6 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2">
-              <span className="text-xs font-semibold text-[#03422A]">
-                4. Principal Barreira Identificada na Sua Rotina
-              </span>
-              <h4 className="text-lg font-serif font-semibold text-stone-900">{barrier.title}</h4>
-              <p className="text-xs text-stone-600 leading-relaxed">{barrier.text}</p>
+            <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2">
+              <FileText className="w-5 h-5 text-[#03422A]" />
+              <h4 className="text-base font-serif font-semibold text-stone-900">
+                Relatório Técnico PAN (7 Eixos)
+              </h4>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Memorial completo com cálculo de gasto energético, divisão de proteínas/carboidratos/gorduras, diagnóstico da sua rotina e metas de hidratação e movimento.
+              </p>
+            </div>
+            <div className="p-5 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-2">
+              <UserCheck className="w-5 h-5 text-[#03422A]" />
+              <h4 className="text-base font-serif font-semibold text-stone-900">
+                Triagem Clínica e Revisão Humana
+              </h4>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Perfis com diabetes, hipertensão, gestação, doenças renais/hepáticas ou histórico bariátrico passam automaticamente por revisão de nutricionista em até 24h.
+              </p>
             </div>
           </div>
-        </div>
+        )}
+      </div>
 
-        {/* 3 PASSOS PRÁTICOS + BOTÃO PDF */}
-        <div className="space-y-3">
-          <h4 className="text-xs font-semibold text-stone-900">
-            3 ajustes práticos para você começar ainda esta semana:
+      {/* BLOCO 3 — CONTRASTE DIRETO: TENTAR SOZINHO VS. PLANO EMAGRESLIM */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="p-6 rounded-2xl bg-white border border-stone-200 space-y-3.5">
+          <p className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+            Continuar tentando no improviso
+          </p>
+          <h4 className="text-lg font-serif font-semibold text-stone-800">
+            O que costuma travar os resultados sozinho
           </h4>
-          <ul className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-stone-700">
-            {practicalTips.map((tip, idx) => (
-              <li key={idx} className="flex items-start gap-2.5 p-4 rounded-xl bg-[#F9F8F4] border border-stone-200">
-                <CheckCircle2 className="w-4 h-4 text-[#03422A] shrink-0 mt-0.5" />
-                <span className="leading-relaxed">{tip}</span>
+          <ul className="space-y-2.5 text-xs sm:text-sm text-stone-600">
+            {[
+              'Chutar porções no "olhômetro" e acabar comendo mais calorias do que imagina — ou cortando demais.',
+              'Cortar arroz, feijão e pão de uma vez, sofrer com fome à noite e abandonar na 2ª semana.',
+              'Perder massa muscular junto com o peso, derrubar o metabolismo e voltar ao peso inicial.',
+              'Ficar perdido na cozinha quando falta algum alimento, sem saber o que substitui na mesma caloria.'
+            ].map(item => (
+              <li key={item} className="flex items-start gap-2.5">
+                <X className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{item}</span>
               </li>
             ))}
           </ul>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-4 border-t border-stone-200">
-          <p className="text-xs text-stone-500 leading-relaxed max-w-2xl">
-            <strong>Nota clínica:</strong> esta análise gratuita organiza sua estimativa metabólica, ciclos de ajuste alimentar, hidratação e barreira de adesão. Ela não substitui consulta presencial nem constitui prescrição médica.
+        <div className="p-6 rounded-2xl bg-[#03422A]/[0.04] border border-[#03422A]/30 space-y-3.5">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#03422A]">
+            Com o Método EmagreSLIM
           </p>
-          <button
-            type="button"
-            onClick={handleDownloadFreePdf}
-            className="px-5 py-2.5 rounded-xl border border-[#03422A] text-[#03422A] hover:bg-[#03422A]/5 text-xs font-semibold flex items-center justify-center gap-2 shrink-0"
-          >
-            <Download className="w-4 h-4" />
-            <span>Salvar Mapeamento em PDF</span>
-          </button>
+          <h4 className="text-lg font-serif font-semibold text-stone-900">
+            Clareza total do primeiro dia até os {formData.targetWeightKg} kg
+          </h4>
+          <ul className="space-y-2.5 text-xs sm:text-sm text-stone-800">
+            {[
+              `Porções exatas em gramas e medidas caseiras calibradas para os seus ~${analysis.estimatedDietKcal} kcal/dia.`,
+              'Comida de verdade mantida no prato, com proteína ajustada para queimar gordura protegendo massa magra.',
+              `Estratégia pensada para neutralizar sua barreira atual ("${barrier.title}").`,
+              'Plano Completo + Dieta Resumida de 1 Folha (geladeira) + trocas ilimitadas + Área do Cliente.'
+            ].map(item => (
+              <li key={item} className="flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-[#03422A] shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{item}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       </div>
 
-      {/* BLOCO 2 — TRANSIÇÃO PARA OFERTA PRINCIPAL + ORDER BUMP OPCIONAL CHÁFIT 21D */}
-      <div className="bg-[#03422A] text-white rounded-2xl p-6 sm:p-10 space-y-6">
-        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 border-b border-emerald-800 pb-5">
-          <div className="space-y-2 max-w-2xl">
-            <span className="text-xs font-semibold text-[#A3E635]">
-              Próximo Passo · Plano Alimentar Personalizado EmagreSLIM
-            </span>
+      {/* BLOCO 4 — OFERTA PRINCIPAL + ORDER BUMP OPCIONAL CHÁFIT 21D + CHECKOUT */}
+      <div
+        id="oferta-plano-completo"
+        className="bg-[#03422A] text-white rounded-2xl p-6 sm:p-10 space-y-6 scroll-mt-6"
+      >
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6 border-b border-emerald-800 pb-6">
+          <div className="space-y-2.5 max-w-2xl">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#A3E635]">
+              Acesso Imediato · Suas Respostas Já Estão Salvas
+            </p>
             <h3 className="text-2xl sm:text-3xl font-serif font-semibold leading-snug text-balance">
-              Sua avaliação foi concluída. Agora transforme suas respostas em um plano alimentar feito para você.
+              {firstName}, libere agora seu Plano Alimentar Completo de ~{analysis.estimatedDietKcal} kcal/dia
             </h3>
             <p className="text-sm text-emerald-100/90 leading-relaxed">
-              Tudo o que você já respondeu continua salvo. Após confirmar o pedido, você preenche apenas suas preferências finais (sem repetir perguntas) para gerar seu plano completo de ~{analysis.estimatedDietKcal} kcal/dia na tela e em PDF.
+              Você não precisa preencher tudo de novo. Após confirmar o pagamento no Mercado Pago, você escolhe apenas os alimentos que prefere (leva ~2 minutos) e baixa na hora seu Plano Completo + Dieta Resumida de 1 Folha.
             </p>
           </div>
 
-          <div className="md:text-right shrink-0">
-            <p className="text-3xl sm:text-4xl font-serif font-semibold tabular-nums">
+          <div className="lg:text-right shrink-0 p-4 rounded-xl bg-white/10 border border-emerald-700/70 space-y-1">
+            <p className="text-[11px] text-emerald-200">
+              Consulta avulsa costuma custar R$ 250–400
+            </p>
+            <p className="text-3xl sm:text-4xl font-serif font-semibold text-white tabular-nums">
               {formatBrl(PLAN_PRICE_BRL)}
             </p>
-            <p className="text-xs text-emerald-200 mt-0.5">Pagamento único · Sem mensalidade</p>
+            <p className="text-xs font-semibold text-[#A3E635]">
+              Pagamento único · Sem mensalidade
+            </p>
           </div>
         </div>
 
-        {/* 4 Benefícios Palpáveis do Plano Completo */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
+        {/* Checklist objetivo de tudo que está incluído nos R$ 67,90 */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
           {[
             {
-              icon: Utensils,
-              title: 'Cardápio completo para sua rotina (3 a 6 refeições)',
-              desc: 'Pratos variados com folhas à vontade, alto volume de legumes, frutas diferentes ao longo do dia e proteínas do dia a dia.'
+              title: 'Cardápio completo (3 a 6 refeições)',
+              desc: `Calibrado para ~${analysis.estimatedDietKcal} kcal/dia e proteção de massa magra.`
             },
             {
-              icon: FileText,
-              title: 'Porções exatas em gramas e medidas caseiras',
-              desc: 'Quantidades calculadas para a sua meta calórica e proteica, com Regra da Metade para montar o prato sem pesar tudo.'
+              title: 'Dieta Resumida de 1 Folha (PDF)',
+              desc: 'Folha limpa só com alimentos, gramagens e água para colar na geladeira.'
             },
             {
-              icon: CheckCircle2,
-              title: 'Lista completa de substituições por grupo',
-              desc: 'Troque carboidratos, frutas, legumes, proteínas e gorduras mantendo o equilíbrio da dieta sem enjoar.'
+              title: 'Tabela de substituições TACO/IBGE',
+              desc: 'Troque frutas, pães, carboidratos e proteínas sem sair da meta.'
             },
             {
-              icon: ShieldCheck,
-              title: 'Relatório técnico, PAN e triagem clínica',
-              desc: 'Memorial completo em PDF para baixar. Se houver condição clínica ou bariátrica, passa por revisão de nutricionista em até 24h.'
+              title: 'Regra da Metade + Medidas Caseiras',
+              desc: 'Para acertar as porções mesmo fora de casa e sem depender de balança.'
+            },
+            {
+              title: 'Relatório Técnico PAN em 7 Eixos',
+              desc: analysis.hasClinicalFlags
+                ? 'Inclui revisão obrigatória de nutricionista em até 24h pelo seu perfil clínico.'
+                : 'Diagnóstico completo + triagem clínica de segurança.'
+            },
+            {
+              title: 'Área do Cliente Vitalícia (/cliente)',
+              desc: 'Seus PDFs salvos para abrir no celular ou baixar novamente quando quiser.'
             }
-          ].map(item => {
-            const Icon = item.icon;
-            return (
-              <div
-                key={item.title}
-                className="p-4 rounded-xl bg-white/10 border border-emerald-700/60 flex items-start gap-3"
-              >
-                <Icon className="w-4 h-4 text-[#A3E635] shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-semibold text-white">{item.title}</p>
-                  <p className="text-xs text-emerald-100/85 mt-1 leading-relaxed">{item.desc}</p>
-                </div>
+          ].map(item => (
+            <div
+              key={item.title}
+              className="p-3.5 rounded-xl bg-white/[0.08] border border-emerald-700/60 flex items-start gap-2.5"
+            >
+              <CheckCircle2 className="w-4 h-4 text-[#A3E635] shrink-0 mt-0.5" />
+              <div>
+                <p className="font-semibold text-white">{item.title}</p>
+                <p className="text-[11px] text-emerald-100/85 mt-0.5 leading-relaxed">{item.desc}</p>
               </div>
-            );
-          })}
+            </div>
+          ))}
         </div>
 
         {/* ORDER BUMP OPCIONAL — CHÁFIT 21D (DESMARCADO POR PADRÃO) */}
@@ -2443,10 +3541,10 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
         </div>
 
         {/* RESUMO TRANSPARENTE + CTA FINAL */}
-        <div className="pt-2 border-t border-emerald-800 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+        <div className="pt-3 border-t border-emerald-800 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
           <div className="space-y-1 text-xs sm:text-sm">
             <div className="flex items-center gap-3 text-emerald-100/90 tabular-nums">
-              <span>Plano Alimentar Personalizado:</span>
+              <span>Plano Alimentar Personalizado + Dieta 1 Folha:</span>
               <strong className="text-white">{formatBrl(PLAN_PRICE_BRL)}</strong>
             </div>
             {includeChaFit21D && (
@@ -2468,7 +3566,9 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
                   {formatBrl(baseTotalBrl)}
                 </span>
               )}
-              <span className="text-2xl font-serif font-semibold">{formatBrl(totalAmountBrl)}</span>
+              <span className="text-2xl sm:text-3xl font-serif font-semibold">
+                {formatBrl(totalAmountBrl)}
+              </span>
             </div>
           </div>
 
@@ -2477,18 +3577,18 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
               type="button"
               disabled={isSubmitting}
               onClick={() => onApproveCheckout(includeChaFit21D, appliedCoupon?.code)}
-              className="w-full sm:w-auto px-7 py-4 rounded-xl bg-white text-[#03422A] hover:bg-emerald-50 text-sm font-semibold flex items-center justify-center gap-2 transition-colors disabled:opacity-60 shrink-0"
+              className="w-full sm:w-auto px-7 py-4 rounded-xl bg-[#A3E635] hover:bg-[#BEF264] text-[#03422A] text-sm font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-60 shrink-0 shadow-sm"
             >
               <CreditCard className="w-4 h-4 shrink-0" />
               <span>
                 {isSubmitting
                   ? 'Abrindo pagamento seguro...'
-                  : `QUERO RECEBER MEU PLANO PERSONALIZADO (${formatBrl(totalAmountBrl)})`}
+                  : `LIBERAR MEU PLANO AGORA (${formatBrl(totalAmountBrl)})`}
               </span>
               <ArrowRight className="w-4 h-4 shrink-0" />
             </button>
-            <p className="text-[11px] text-emerald-200/85">
-              Pagamento seguro via Mercado Pago · Garantia legal de 7 dias · Acesso imediato
+            <p className="text-[11px] text-emerald-200/90 text-center sm:text-right">
+              Pix ou Cartão via Mercado Pago · Garantia incondicional de 7 dias · Liberação imediata
             </p>
           </div>
         </div>
@@ -2546,6 +3646,69 @@ export const FreeResultOfferSection: React.FC<FreeResultOfferSectionProps> = ({
             </div>
           </div>
         )}
+      </div>
+
+      {/* BLOCO 5 — DÚVIDAS RÁPIDAS ANTES DE DECIDIR */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-8 space-y-4">
+        <div className="space-y-1">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#03422A]">
+            Dúvidas Frequentes
+          </p>
+          <h4 className="text-xl font-serif font-semibold text-stone-900">
+            Ainda com alguma dúvida antes de liberar seu plano?
+          </h4>
+        </div>
+
+        <div className="divide-y divide-stone-200 border-t border-b border-stone-200">
+          {OFFER_FAQ_ITEMS.map((item, idx) => {
+            const isOpen = openFaqIndex === idx;
+            return (
+              <div key={item.q} className="py-3.5">
+                <button
+                  type="button"
+                  onClick={() => setOpenFaqIndex(isOpen ? null : idx)}
+                  className="w-full flex items-center justify-between gap-4 text-left text-xs sm:text-sm font-semibold text-stone-900 hover:text-[#03422A] transition-colors"
+                >
+                  <span>{item.q}</span>
+                  {isOpen ? (
+                    <ChevronUp className="w-4 h-4 text-stone-500 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-stone-500 shrink-0" />
+                  )}
+                </button>
+                {isOpen && (
+                  <p className="mt-2 text-xs sm:text-sm text-stone-600 leading-relaxed pr-6">
+                    {item.a}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+          <p className="text-xs text-stone-500">
+            Quer guardar primeiro o seu diagnóstico gratuito? Você também pode baixar o PDF agora.
+          </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleDownloadFreePdf}
+              className="px-4 py-2 rounded-xl border border-stone-300 text-stone-700 hover:border-[#03422A] hover:text-[#03422A] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Baixar Diagnóstico Grátis</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleScrollToOffer}
+              className="px-4 py-2 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+            >
+              <span>Liberar Plano Completo</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
       </div>
     </section>
   );

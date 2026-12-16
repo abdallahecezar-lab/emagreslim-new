@@ -526,9 +526,11 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
                       <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
-                        <span className="text-[11px] text-stone-500 block">Adesão à dieta</span>
+                        <span className="text-[11px] text-stone-500 block">Adesão semanal à dieta</span>
                         <strong className="text-base text-[#03422A]">
-                          {selectedAssessment.input.reassessmentFeedback.adherenceScore} / 5
+                          {typeof selectedAssessment.input.reassessmentFeedback.weeklyAdherence0to10 === 'number'
+                            ? `${selectedAssessment.input.reassessmentFeedback.weeklyAdherence0to10} / 10`
+                            : `${selectedAssessment.input.reassessmentFeedback.adherenceScore} / 5`}
                         </strong>
                       </div>
                       <div className="p-2.5 rounded-lg bg-white border border-emerald-200">
@@ -544,6 +546,53 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                         </strong>
                       </div>
                     </div>
+
+                    {(selectedAssessment.input.reassessmentFeedback.fruitsTargetMet ||
+                      selectedAssessment.input.reassessmentFeedback.veggiesTargetMet ||
+                      selectedAssessment.input.reassessmentFeedback.waterTargetMet) && (
+                      <div className="p-3 rounded-lg bg-white border border-emerald-200/90 space-y-1.5 text-xs">
+                        <span className="font-semibold text-[#03422A] block">
+                          Auditoria de Volume Alimentar e Hidratação (Frutas, Verduras/Legumes e Água)
+                        </span>
+                        {selectedAssessment.input.reassessmentFeedback.fruitsTargetMet && (
+                          <p>
+                            <strong>Frutas (porções diárias):</strong>{' '}
+                            <span className="uppercase font-semibold">
+                              {selectedAssessment.input.reassessmentFeedback.fruitsTargetMet}
+                            </span>
+                            {selectedAssessment.input.reassessmentFeedback.fruitsBarrierReasons &&
+                            selectedAssessment.input.reassessmentFeedback.fruitsBarrierReasons.length > 0
+                              ? ` — Motivos: ${selectedAssessment.input.reassessmentFeedback.fruitsBarrierReasons.join(' · ')}`
+                              : ''}
+                          </p>
+                        )}
+                        {selectedAssessment.input.reassessmentFeedback.veggiesTargetMet && (
+                          <p>
+                            <strong>Verduras e legumes (volume diário):</strong>{' '}
+                            <span className="uppercase font-semibold">
+                              {selectedAssessment.input.reassessmentFeedback.veggiesTargetMet}
+                            </span>
+                            {selectedAssessment.input.reassessmentFeedback.veggiesBarrierReasons &&
+                            selectedAssessment.input.reassessmentFeedback.veggiesBarrierReasons.length > 0
+                              ? ` — Motivos: ${selectedAssessment.input.reassessmentFeedback.veggiesBarrierReasons.join(' · ')}`
+                              : ''}
+                          </p>
+                        )}
+                        {selectedAssessment.input.reassessmentFeedback.waterTargetMet && (
+                          <p>
+                            <strong>Consumo de água ({selectedAssessment.input.waterIntakeLiters} L/dia):</strong>{' '}
+                            <span className="uppercase font-semibold">
+                              {selectedAssessment.input.reassessmentFeedback.waterTargetMet}
+                            </span>
+                            {selectedAssessment.input.reassessmentFeedback.waterBarrierReasons &&
+                            selectedAssessment.input.reassessmentFeedback.waterBarrierReasons.length > 0
+                              ? ` — Motivos: ${selectedAssessment.input.reassessmentFeedback.waterBarrierReasons.join(' · ')}`
+                              : ''}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     <div className="space-y-1.5 pt-1">
                       {typeof selectedAssessment.input.reassessmentFeedback.previousWeightKg === 'number' && (
                         <p className="tabular-nums">

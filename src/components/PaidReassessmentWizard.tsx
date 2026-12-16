@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   ChevronLeft,
   Dumbbell,
+  Droplets,
+  Leaf,
   Send,
   Sparkles
 } from 'lucide-react';
@@ -13,6 +15,7 @@ import { evaluateDataSanityLock } from '../shared/clinicalEngine';
 import type {
   AssessmentInput,
   ReassessmentFeedback,
+  ReassessmentTargetStatus,
   ReassessmentTrainingChange
 } from '../shared/types';
 
@@ -24,10 +27,30 @@ interface PaidReassessmentWizardProps {
   orderId: string;
   onBackToCheckout: () => void;
   onSubmitFullAssessment: () => Promise<void>;
+  onSavePaidProgress?: (
+    stepNumber: number,
+    totalSteps: number,
+    stepLabel: string,
+    currentForm: AssessmentInput
+  ) => void;
   isSubmitting: boolean;
 }
 
-const TOTAL_REASSESSMENT_STEPS = 10;
+const TOTAL_REASSESSMENT_STEPS = 11;
+
+const REASSESSMENT_STEP_LABELS: Record<number, string> = {
+  1: 'Reavaliação: Peso atual e meta',
+  2: 'Reavaliação: Adesão semanal (0 a 10)',
+  3: 'Reavaliação: Satisfação com a evolução',
+  4: 'Reavaliação: Dificuldade da dieta',
+  5: 'Reavaliação: Refeição mais fácil',
+  6: 'Reavaliação: Refeição mais difícil',
+  7: 'Reavaliação: Rotina de treinos',
+  8: 'Reavaliação: Frutas, verduras, legumes e água',
+  9: 'Reavaliação: Sinais do corpo e fim de semana',
+  10: 'Reavaliação: Novidades clínicas e observações',
+  11: 'Reavaliação: Revisão final'
+};
 
 const MEAL_SLOTS = [
   'Café da manhã',
@@ -88,13 +111,54 @@ const TRAINING_OPTIONS: Array<{
   }
 ];
 
-const ADHERENCE_LABELS: Record<1 | 2 | 3 | 4 | 5, string> = {
-  1: 'Quase não consegui seguir (menos de 30%)',
-  2: 'Segui pouco, escapei vários dias (30% a 50%)',
-  3: 'Segui razoavelmente bem (50% a 70%)',
-  4: 'Segui bem a maior parte dos dias (70% a 85%)',
-  5: 'Segui praticamente à risca (acima de 85%)'
-};
+const FRUITS_BARRIER_REASONS = [
+  'Sem tempo para lavar, descascar ou picar no dia a dia',
+  'Difícil de levar para o trabalho ou comer fora de casa',
+  'Não gosto muito ou enjoei das opções sugeridas',
+  'Custo elevado ou difícil de encontrar no mercado',
+  'Acabei esquecendo de comer nos horários dos lanches'
+];
+
+const VEGGIES_BARRIER_REASONS = [
+  'Sem tempo ou disposição para lavar e preparar saladas/legumes',
+  'Como fora de casa e o restaurante tem poucas opções',
+  'Não gosto do sabor/textura ou enjoei das opções',
+  'Estragam rápido em casa ou pesaram no orçamento',
+  'Esqueci ou deixei de lado na correria das refeições'
+];
+
+const WATER_BARRIER_REASONS = [
+  'Esqueço de beber na correria do trabalho ou da rotina',
+  'Não sinto sede e não tenho o hábito de beber água',
+  'Não deixo garrafinha por perto quando saio de casa',
+  'Evito beber muito para não precisar ir ao banheiro toda hora',
+  'Acho sem graça beber só água pura (chás nos intervalos ajudariam)'
+];
+
+const TARGET_STATUS_OPTIONS: Array<{
+  key: ReassessmentTargetStatus;
+  label: string;
+}> = [
+  { key: 'sim', label: 'Sim, atingi quase todos os dias' },
+  { key: 'parcial', label: 'Parcialmente (alguns dias sim, outros não)' },
+  { key: 'nao', label: 'Não consegui atingir' }
+];
+
+function mapWeekly10ToScore5(val: number): 1 | 2 | 3 | 4 | 5 {
+  if (val <= 2) return 1;
+  if (val <= 4) return 2;
+  if (val <= 6) return 3;
+  if (val <= 8) return 4;
+  return 5;
+}
+
+function describeWeeklyAdherence10(val: number): string {
+  if (val <= 2) return 'Adesão muito baixa — precisamos simplificar a rotina e remover fricções.';
+  if (val <= 4) return 'Adesão baixa (escapou vários dias) — vamos ajustar praticidade e saciedade.';
+  if (val <= 6) return 'Adesão intermediária — boa base, mas há pontos claros para destravar.';
+  if (val <= 8) return 'Boa adesão semanal — ritmo consistente com margem para ajuste fino.';
+  return 'Excelente adesão (praticamente à risca) — ótimo fôlego para evoluir.';
+}
 
 const SATISFACTION_LABELS: Record<1 | 2 | 3 | 4 | 5, string> = {
   1: 'Muito insatisfeito(a) com o resultado até aqui',
@@ -116,6 +180,7 @@ function createDefaultFeedback(prevWeight?: number): ReassessmentFeedback {
   return {
     previousWeightKg: prevWeight,
     adherenceScore: 4,
+    weeklyAdherence0to10: 8,
     satisfactionScore: 4,
     difficultyScore: 2,
     easiestMeal: '',
@@ -124,6 +189,12 @@ function createDefaultFeedback(prevWeight?: number): ReassessmentFeedback {
     hardestMealReasons: [],
     trainingChange: 'sem_mudanca',
     routineNotes: '',
+    fruitsTargetMet: 'sim',
+    fruitsBarrierReasons: [],
+    veggiesTargetMet: 'sim',
+    veggiesBarrierReasons: [],
+    waterTargetMet: 'sim',
+    waterBarrierReasons: [],
     panBarrierProgress: 'melhorou_pouco',
     weekendAdherence: 'saiu_1_2_refeicoes',
     hungerLevelScore: 3,
@@ -144,12 +215,14 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
   orderId,
   onBackToCheckout,
   onSubmitFullAssessment,
+  onSavePaidProgress,
   isSubmitting
 }) => {
   const currentStep = Math.min(TOTAL_REASSESSMENT_STEPS, Math.max(1, step));
   const progressPercent = Math.round((currentStep / TOTAL_REASSESSMENT_STEPS) * 100);
 
   const [stepError, setStepError] = useState<string | null>(null);
+  const [reassessmentReviewConfirmed, setReassessmentReviewConfirmed] = useState(false);
   const [weightInput, setWeightInput] = useState(
     formData.weightKg ? String(formData.weightKg) : ''
   );
@@ -185,7 +258,12 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
   };
 
   const toggleReason = (
-    field: 'easiestMealReasons' | 'hardestMealReasons',
+    field:
+      | 'easiestMealReasons'
+      | 'hardestMealReasons'
+      | 'fruitsBarrierReasons'
+      | 'veggiesBarrierReasons'
+      | 'waterBarrierReasons',
     reason: string
   ) => {
     const current = feedback[field] || [];
@@ -193,6 +271,11 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
     const updated = exists ? current.filter(r => r !== reason) : [...current, reason];
     updateFeedback({ [field]: updated });
   };
+
+  const weeklyScore10 =
+    typeof feedback.weeklyAdherence0to10 === 'number'
+      ? feedback.weeklyAdherence0to10
+      : feedback.adherenceScore * 2;
 
   const strategyPreview = useMemo(() => {
     const remaining = Math.max(0, Number((formData.weightKg - formData.targetWeightKg).toFixed(1)));
@@ -206,36 +289,49 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
     }
     const lowEnergyOrHighHunger =
       (feedback.energySleepScore ?? 4) <= 2 || (feedback.hungerLevelScore ?? 3) >= 4;
+    const missedCoreVolume =
+      feedback.fruitsTargetMet === 'nao' ||
+      feedback.veggiesTargetMet === 'nao' ||
+      feedback.waterTargetMet === 'nao';
+
     if (
-      feedback.adherenceScore >= 4 &&
+      weeklyScore10 >= 8 &&
       feedback.satisfactionScore >= 4 &&
       feedback.difficultyScore <= 2 &&
       !lowEnergyOrHighHunger &&
+      !missedCoreVolume &&
       remaining >= 6
     ) {
       return {
-        title: 'Ritmo Mais Enxuto e Acelerado (Seguro)',
+        title: 'Ritmo Acelerado Seguro (até -35% TDEE · Proteína 1,8 g/kg)',
         tone: 'emerald' as const,
-        detail: `Como você teve ótima adesão (${feedback.adherenceScore}/5), alta satisfação (${feedback.satisfactionScore}/5), boa energia/controle de fome e ainda tem ${remaining} kg até sua meta, vamos calibrar um déficit mais assertivo (-24% TDEE) com proteína elevada (1,7 g/kg) para acelerar resultados sem perder massa magra.`
+        detail: `Como você teve ótima adesão semanal (${weeklyScore10}/10), bateu frutas, verduras e água, manteve boa energia/fome e ainda tem ${remaining} kg até sua meta, vamos intensificar o déficit com segurança mantendo alto volume e proteção muscular.`
       };
     }
-    if (feedback.difficultyScore >= 4 || feedback.adherenceScore <= 2 || lowEnergyOrHighHunger) {
+    if (feedback.difficultyScore >= 4 || weeklyScore10 <= 4 || lowEnergyOrHighHunger) {
       return {
         title: 'Ritmo de Alta Adesão, Energia e Saciedade',
         tone: 'amber' as const,
-        detail: `Como o ciclo anterior apresentou mais fricção, fome ou queda de energia, vamos suavizar o déficit (-14% TDEE) e reforçar volume/praticidade especialmente em "${feedback.hardestMeal || 'sua refeição mais difícil'}" para destravar constância.`
+        detail: `Como o ciclo anterior apresentou mais fricção (adesão ${weeklyScore10}/10), fome ou queda de energia, vamos suavizar o déficit e reforçar praticidade em "${feedback.hardestMeal || 'sua refeição mais difícil'}" e nos pilares que faltaram.`
       };
     }
     return {
-      title: 'Ritmo Equilibrado Progressivo',
+      title: 'Ritmo Calibrado Progressivo com Ajustes de Rotina',
       tone: 'stone' as const,
-      detail: `Vamos manter um déficit consistente (-19% TDEE), preservar o que funcionou bem em "${feedback.easiestMeal || 'sua rotina'}" e ajustar substituições e porções na refeição mais desafiadora ("${feedback.hardestMeal || 'tarde/noite'}").`
+      detail: `Vamos recalibrar as calorias para o seu novo peso (${formData.weightKg} kg), preservar o que funcionou em "${feedback.easiestMeal || 'sua rotina'}" e ajustar "${feedback.hardestMeal || 'sua refeição mais difícil'}" junto aos pontos de frutas, vegetais e água.`
     };
-  }, [feedback, formData.weightKg, formData.targetWeightKg]);
+  }, [feedback, weeklyScore10, formData.weightKg, formData.targetWeightKg]);
 
-  const goTo = (next: number) => {
+  const goTo = (next: number, latestForm?: AssessmentInput) => {
+    const clamped = Math.min(TOTAL_REASSESSMENT_STEPS, Math.max(1, next));
     setStepError(null);
-    setStep(next);
+    setStep(clamped);
+    onSavePaidProgress?.(
+      clamped,
+      TOTAL_REASSESSMENT_STEPS,
+      REASSESSMENT_STEP_LABELS[clamped] || `Reavaliação etapa ${clamped}`,
+      latestForm || formData
+    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -268,18 +364,19 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
         : w > prevWeight + 1.5
           ? 'ganho_gradual'
           : 'estavel';
-    setFormData(prev => ({
-      ...prev,
+    const nextForm: AssessmentInput = {
+      ...formData,
       journeyType: 'reassessment',
       weightKg: w,
       targetWeightKg: t,
       recentWeightChange: recentChange,
       reassessmentFeedback: {
-        ...(prev.reassessmentFeedback || createDefaultFeedback(prevWeight)),
+        ...(formData.reassessmentFeedback || createDefaultFeedback(prevWeight)),
         previousWeightKg: prevWeight
       }
-    }));
-    goTo(2);
+    };
+    setFormData(nextForm);
+    goTo(2, nextForm);
   };
 
   return (
@@ -382,49 +479,56 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
           </div>
         )}
 
-        {/* ETAPA 2 — Adesão (1 a 5) */}
+        {/* ETAPA 2 — Adesão Semanal (Escala de 0 a 10) */}
         {currentStep === 2 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#03422A]">Etapa 2 · Adesão à dieta anterior</span>
+              <span className="text-xs font-semibold text-[#03422A]">Etapa 2 · Adesão durante a semana</span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
-                De 1 a 5, o quanto você conseguiu seguir a dieta?
+                Em uma escala de 0 a 10, o quanto você conseguiu seguir a dieta durante a semana?
               </h2>
               <p className="text-sm text-stone-600">
-                Seja 100% sincero(a): essa nota define se precisamos simplificar ou avançar a intensidade do próximo plano.
+                Seja 100% sincero(a): 0 significa que não conseguiu seguir e 10 significa que seguiu praticamente à risca. Essa nota calibra o ritmo do próximo plano.
               </p>
             </div>
 
-            <div className="space-y-2.5">
-              {([1, 2, 3, 4, 5] as const).map(score => {
-                const selected = adherenceConfirmed && feedback.adherenceScore === score;
-                return (
-                  <button
-                    key={score}
-                    type="button"
-                    onClick={() => {
-                      setAdherenceConfirmed(true);
-                      updateFeedback({ adherenceScore: score });
-                    }}
-                    className={`w-full p-4 rounded-xl border text-left flex items-center gap-4 transition-colors ${
-                      selected
-                        ? 'border-[#03422A] bg-[#03422A]/5 text-[#03422A]'
-                        : 'border-stone-200 hover:bg-stone-50 text-stone-800'
-                    }`}
-                  >
-                    <span
-                      className={`w-9 h-9 rounded-lg flex items-center justify-center font-bold text-sm shrink-0 tabular-nums ${
+            <div className="space-y-3">
+              <div className="grid grid-cols-6 sm:grid-cols-11 gap-2">
+                {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(val => {
+                  const selected = adherenceConfirmed && weeklyScore10 === val;
+                  return (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => {
+                        setAdherenceConfirmed(true);
+                        updateFeedback({
+                          weeklyAdherence0to10: val,
+                          adherenceScore: mapWeekly10ToScore5(val)
+                        });
+                      }}
+                      className={`py-3 rounded-xl border text-sm font-bold tabular-nums transition-colors ${
                         selected
-                          ? 'bg-[#03422A] text-white'
-                          : 'bg-stone-100 text-stone-700 border border-stone-200'
+                          ? 'border-[#03422A] bg-[#03422A] text-white'
+                          : 'border-stone-200 hover:bg-stone-50 text-stone-800'
                       }`}
                     >
-                      {score}
-                    </span>
-                    <span className="text-sm font-medium">{ADHERENCE_LABELS[score]}</span>
-                  </button>
-                );
-              })}
+                      {val}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-stone-500 px-0.5">
+                <span>0 · Não consegui seguir</span>
+                <span>10 · Segui à risca</span>
+              </div>
+
+              {adherenceConfirmed && (
+                <div className="p-4 rounded-xl bg-[#F9F8F4] border border-[#03422A]/20 text-xs sm:text-sm text-stone-800">
+                  <strong className="text-[#03422A] tabular-nums">Nota {weeklyScore10}/10:</strong>{' '}
+                  {describeWeeklyAdherence10(weeklyScore10)}
+                </div>
+              )}
             </div>
 
             {stepError && (
@@ -447,7 +551,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
                 type="button"
                 onClick={() => {
                   if (!adherenceConfirmed) {
-                    setStepError('Selecione uma nota de 1 a 5 sobre a sua adesão.');
+                    setStepError('Selecione uma nota de 0 a 10 sobre o quanto seguiu a dieta na semana.');
                     return;
                   }
                   goTo(3);
@@ -984,18 +1088,316 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
           </div>
         )}
 
-        {/* ETAPA 8 — Evolução do PAN, Fim de Semana e Sinais do Corpo */}
+        {/* ETAPA 8 — Auditoria de Frutas, Verduras/Legumes e Consumo de Água */}
         {currentStep === 8 && (
+          <div className="space-y-6">
+            <div className="space-y-1.5">
+              <span className="text-xs font-semibold text-[#03422A] inline-flex items-center gap-1.5">
+                <Leaf className="w-3.5 h-3.5" />
+                <span>Etapa 8 · Auditoria de Frutas, Verduras/Legumes e Água</span>
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                Você conseguiu atingir as porções de frutas, verduras/legumes e a meta de água?
+              </h2>
+              <p className="text-sm text-stone-600">
+                Esses 3 pilares garantem saciedade, fibras e micronutrientes. Se algum não foi batido, vamos investigar o motivo exato para ajustar no seu novo plano.
+              </p>
+            </div>
+
+            {/* 1. FRUTAS */}
+            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-3">
+              <p className="text-xs sm:text-sm font-semibold text-stone-900">
+                1. As quantidades e porções diárias de FRUTAS foram atingidas?
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {TARGET_STATUS_OPTIONS.map(opt => {
+                  const active = (feedback.fruitsTargetMet || 'sim') === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() =>
+                        updateFeedback({
+                          fruitsTargetMet: opt.key,
+                          ...(opt.key === 'sim' ? { fruitsBarrierReasons: [] } : {})
+                        })
+                      }
+                      className={`px-3 py-2.5 rounded-xl border text-xs font-semibold text-left sm:text-center transition-colors ${
+                        active
+                          ? 'border-[#03422A] bg-[#03422A] text-white'
+                          : 'border-stone-200 bg-white hover:bg-stone-50 text-stone-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {feedback.fruitsTargetMet && feedback.fruitsTargetMet !== 'sim' && (
+                <div className="pt-1 space-y-2">
+                  <p className="text-[11px] font-semibold text-[#03422A]">
+                    O que dificultou bater as frutas? (marque um ou mais motivos)
+                  </p>
+                  <div className="space-y-1.5">
+                    {FRUITS_BARRIER_REASONS.map(reason => {
+                      const checked = (feedback.fruitsBarrierReasons || []).includes(reason);
+                      return (
+                        <button
+                          key={reason}
+                          type="button"
+                          onClick={() => toggleReason('fruitsBarrierReasons', reason)}
+                          className={`w-full px-3 py-2.5 rounded-lg border text-left text-xs flex items-center gap-2.5 transition-colors ${
+                            checked
+                              ? 'border-[#03422A] bg-white text-[#03422A] font-semibold'
+                              : 'border-stone-200 bg-white/70 hover:bg-white text-stone-700'
+                          }`}
+                        >
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              checked
+                                ? 'bg-[#03422A] border-[#03422A] text-white'
+                                : 'border-stone-300 bg-white'
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3" />}
+                          </span>
+                          <span>{reason}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 2. VERDURAS E LEGUMES */}
+            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-3">
+              <p className="text-xs sm:text-sm font-semibold text-stone-900">
+                2. As porções diárias de VERDURAS e LEGUMES foram atingidas?
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {TARGET_STATUS_OPTIONS.map(opt => {
+                  const active = (feedback.veggiesTargetMet || 'sim') === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() =>
+                        updateFeedback({
+                          veggiesTargetMet: opt.key,
+                          ...(opt.key === 'sim' ? { veggiesBarrierReasons: [] } : {})
+                        })
+                      }
+                      className={`px-3 py-2.5 rounded-xl border text-xs font-semibold text-left sm:text-center transition-colors ${
+                        active
+                          ? 'border-[#03422A] bg-[#03422A] text-white'
+                          : 'border-stone-200 bg-white hover:bg-stone-50 text-stone-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {feedback.veggiesTargetMet && feedback.veggiesTargetMet !== 'sim' && (
+                <div className="pt-1 space-y-2">
+                  <p className="text-[11px] font-semibold text-[#03422A]">
+                    O que dificultou comer verduras e legumes? (marque um ou mais motivos)
+                  </p>
+                  <div className="space-y-1.5">
+                    {VEGGIES_BARRIER_REASONS.map(reason => {
+                      const checked = (feedback.veggiesBarrierReasons || []).includes(reason);
+                      return (
+                        <button
+                          key={reason}
+                          type="button"
+                          onClick={() => toggleReason('veggiesBarrierReasons', reason)}
+                          className={`w-full px-3 py-2.5 rounded-lg border text-left text-xs flex items-center gap-2.5 transition-colors ${
+                            checked
+                              ? 'border-[#03422A] bg-white text-[#03422A] font-semibold'
+                              : 'border-stone-200 bg-white/70 hover:bg-white text-stone-700'
+                          }`}
+                        >
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              checked
+                                ? 'bg-[#03422A] border-[#03422A] text-white'
+                                : 'border-stone-300 bg-white'
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3" />}
+                          </span>
+                          <span>{reason}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 3. CONSUMO DE ÁGUA */}
+            <div className="p-4 rounded-xl bg-sky-50/50 border border-sky-200/80 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <p className="text-xs sm:text-sm font-semibold text-stone-900 flex items-center gap-1.5">
+                  <Droplets className="w-4 h-4 text-sky-700 shrink-0" />
+                  <span>3. A meta diária de ÁGUA foi atingida?</span>
+                </p>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-medium text-stone-600">Média atual:</span>
+                  <select
+                    value={formData.waterIntakeLiters}
+                    onChange={e =>
+                      setFormData(prev => ({
+                        ...prev,
+                        waterIntakeLiters: Number(e.target.value)
+                      }))
+                    }
+                    className="px-2.5 py-1.5 rounded-lg border border-sky-200 bg-white text-xs font-semibold text-stone-800 tabular-nums"
+                  >
+                    <option value={0.8}>~0,8 L/dia</option>
+                    <option value={1.2}>~1,2 L/dia</option>
+                    <option value={1.5}>~1,5 L/dia</option>
+                    <option value={2.0}>~2,0 L/dia</option>
+                    <option value={2.5}>~2,5 L/dia</option>
+                    <option value={3.0}>~3,0 L/dia</option>
+                    <option value={3.5}>~3,5 L/dia ou mais</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {TARGET_STATUS_OPTIONS.map(opt => {
+                  const active = (feedback.waterTargetMet || 'sim') === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() =>
+                        updateFeedback({
+                          waterTargetMet: opt.key,
+                          ...(opt.key === 'sim'
+                            ? { waterBarrierReasons: [] }
+                            : { bowelHydrationStatus: 'agua_baixa' })
+                        })
+                      }
+                      className={`px-3 py-2.5 rounded-xl border text-xs font-semibold text-left sm:text-center transition-colors ${
+                        active
+                          ? 'border-[#03422A] bg-[#03422A] text-white'
+                          : 'border-stone-200 bg-white hover:bg-stone-50 text-stone-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {feedback.waterTargetMet && feedback.waterTargetMet !== 'sim' && (
+                <div className="pt-1 space-y-2">
+                  <p className="text-[11px] font-semibold text-sky-900">
+                    O que dificultou beber água todos os dias? (marque um ou mais motivos)
+                  </p>
+                  <div className="space-y-1.5">
+                    {WATER_BARRIER_REASONS.map(reason => {
+                      const checked = (feedback.waterBarrierReasons || []).includes(reason);
+                      return (
+                        <button
+                          key={reason}
+                          type="button"
+                          onClick={() => toggleReason('waterBarrierReasons', reason)}
+                          className={`w-full px-3 py-2.5 rounded-lg border text-left text-xs flex items-center gap-2.5 transition-colors ${
+                            checked
+                              ? 'border-[#03422A] bg-white text-[#03422A] font-semibold'
+                              : 'border-sky-200/80 bg-white/80 hover:bg-white text-stone-700'
+                          }`}
+                        >
+                          <span
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                              checked
+                                ? 'bg-[#03422A] border-[#03422A] text-white'
+                                : 'border-stone-300 bg-white'
+                            }`}
+                          >
+                            {checked && <Check className="w-3 h-3" />}
+                          </span>
+                          <span>{reason}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {stepError && (
+              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{stepError}</span>
+              </p>
+            )}
+
+            <div className="pt-2 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => goTo(7)}
+                className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Voltar</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    feedback.fruitsTargetMet &&
+                    feedback.fruitsTargetMet !== 'sim' &&
+                    (!feedback.fruitsBarrierReasons || feedback.fruitsBarrierReasons.length === 0)
+                  ) {
+                    setStepError('Marque pelo menos um motivo pelo qual as porções de frutas não foram totalmente atingidas.');
+                    return;
+                  }
+                  if (
+                    feedback.veggiesTargetMet &&
+                    feedback.veggiesTargetMet !== 'sim' &&
+                    (!feedback.veggiesBarrierReasons || feedback.veggiesBarrierReasons.length === 0)
+                  ) {
+                    setStepError('Marque pelo menos um motivo pelo qual verduras e legumes não foram totalmente atingidos.');
+                    return;
+                  }
+                  if (
+                    feedback.waterTargetMet &&
+                    feedback.waterTargetMet !== 'sim' &&
+                    (!feedback.waterBarrierReasons || feedback.waterBarrierReasons.length === 0)
+                  ) {
+                    setStepError('Marque pelo menos um motivo pelo qual a meta de água não foi totalmente atingida.');
+                    return;
+                  }
+                  goTo(9);
+                }}
+                className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <span>Continuar</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ETAPA 9 — Evolução do PAN, Fim de Semana e Sinais do Corpo */}
+        {currentStep === 9 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A]">
-                Etapa 8 · Evolução do PAN e sinais fisiológicos
+                Etapa 9 · Evolução do PAN e sinais fisiológicos
               </span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
                 Como seu corpo e sua barreira principal responderam neste ciclo?
               </h2>
               <p className="text-sm text-stone-600">
-                Esses sinais ajudam a ajustar fome, sono, hidratação, intestino e finais de semana como em uma consulta completa de retorno.
+                Esses sinais ajudam a ajustar fome, sono, intestino e finais de semana como em uma consulta completa de retorno.
               </p>
             </div>
 
@@ -1085,7 +1487,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-stone-700 mb-1.5">
-                  Intestino e hidratação
+                  Intestino e conforto digestivo
                 </label>
                 <select
                   value={feedback.bowelHydrationStatus || 'otimo'}
@@ -1179,7 +1581,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goTo(7)}
+                onClick={() => goTo(8)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1187,7 +1589,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => goTo(9)}
+                onClick={() => goTo(10)}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <span>Continuar</span>
@@ -1197,11 +1599,11 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
           </div>
         )}
 
-        {/* ETAPA 9 — Atualização de Preferências, Refeições e Segurança */}
-        {currentStep === 9 && (
+        {/* ETAPA 10 — Atualização de Preferências, Refeições e Segurança */}
+        {currentStep === 10 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#03422A]">Etapa 9 · Ajuste fino do cardápio</span>
+              <span className="text-xs font-semibold text-[#03422A]">Etapa 10 · Ajuste fino do cardápio</span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
                 Quer ajustar o número de refeições ou trocar algum alimento?
               </h2>
@@ -1275,7 +1677,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => goTo(8)}
+                onClick={() => goTo(9)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1290,7 +1692,7 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
                       prev.firstWeekChange ||
                       `Ajustar ${feedback.hardestMeal} mantendo o que funcionou em ${feedback.easiestMeal}.`
                   }));
-                  goTo(10);
+                  goTo(11);
                 }}
                 className="px-6 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold inline-flex items-center gap-1.5"
               >
@@ -1301,13 +1703,13 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
           </div>
         )}
 
-        {/* ETAPA 10 — Resumo da Estratégia Individualizada & Envio */}
-        {currentStep === 10 && (
+        {/* ETAPA 11 — Resumo da Estratégia Individualizada & Envio */}
+        {currentStep === 11 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
               <span className="text-xs font-semibold text-[#03422A] inline-flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Etapa 10 · Calibração pronta para o novo ciclo</span>
+                <span>Etapa 11 · Calibração pronta para o novo ciclo</span>
               </span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
                 Resumo da sua Reavaliação Individualizada
@@ -1330,9 +1732,9 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
 
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-center">
               <div className="p-3 rounded-xl bg-[#F9F8F4] border border-stone-200">
-                <span className="text-[11px] text-stone-500 block">Adesão</span>
-                <strong className="text-lg font-serif text-stone-900 tabular-nums">
-                  {feedback.adherenceScore}/5
+                <span className="text-[11px] text-stone-500 block">Adesão Semanal</span>
+                <strong className="text-lg font-serif text-[#03422A] tabular-nums">
+                  {weeklyScore10}/10
                 </strong>
               </div>
               <div className="p-3 rounded-xl bg-[#F9F8F4] border border-stone-200">
@@ -1362,8 +1764,25 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
             </div>
 
             <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 text-xs text-stone-700 space-y-1.5">
+              <div className="flex items-center justify-between gap-2 pb-1">
+                <strong className="text-stone-900">Resumo das respostas da Reavaliação</strong>
+                <button
+                  type="button"
+                  onClick={() => goTo(1)}
+                  className="text-[#03422A] font-semibold hover:underline"
+                >
+                  Editar peso/meta
+                </button>
+              </div>
               <p>
-                <strong>Medidas:</strong> {formData.weightKg} kg → Meta {formData.targetWeightKg} kg · Treino: {formData.exerciseMinutesPerWeek} min/sem
+                <strong>Contato:</strong> {formData.memberName} · {formData.email}
+                {formData.whatsapp ? ` · ${formData.whatsapp}` : ''}
+              </p>
+              <p>
+                <strong>Medidas:</strong> {formData.weightKg} kg → Meta {formData.targetWeightKg} kg · Treino: {formData.exerciseMinutesPerWeek} min/sem · Água: {formData.waterIntakeLiters} L/dia
+              </p>
+              <p>
+                <strong>Pilares de volume e hidratação:</strong> Frutas ({feedback.fruitsTargetMet || 'sim'}) · Verduras/Legumes ({feedback.veggiesTargetMet || 'sim'}) · Água ({feedback.waterTargetMet || 'sim'})
               </p>
               <p>
                 <strong>Refeição mais fácil:</strong> {feedback.easiestMeal} ({feedback.easiestMealReasons.length} motivo(s))
@@ -1373,10 +1792,38 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
               </p>
             </div>
 
+            <label
+              className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-colors ${
+                reassessmentReviewConfirmed
+                  ? 'border-[#03422A] bg-emerald-50/70'
+                  : 'border-stone-300 bg-white hover:bg-stone-50'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={reassessmentReviewConfirmed}
+                onChange={e => {
+                  setStepError(null);
+                  setReassessmentReviewConfirmed(e.target.checked);
+                }}
+                className="mt-0.5 h-4 w-4 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+              />
+              <span className="text-xs text-stone-800 leading-relaxed">
+                <strong>OK, revisei minha reavaliação:</strong> confirmo que meu novo peso, adesão e observações acima estão corretos para recalibrar meu Plano Alimentar.
+              </span>
+            </label>
+
+            {stepError && (
+              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{stepError}</span>
+              </p>
+            )}
+
             <div className="pt-2 flex items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={() => goTo(9)}
+                onClick={() => goTo(10)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50 inline-flex items-center gap-1"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
@@ -1385,11 +1832,20 @@ export const PaidReassessmentWizard: React.FC<PaidReassessmentWizardProps> = ({
               <button
                 type="button"
                 disabled={isSubmitting}
-                onClick={onSubmitFullAssessment}
+                onClick={() => {
+                  if (!reassessmentReviewConfirmed) {
+                    setStepError(
+                      'Marque a caixa acima confirmando que revisou suas informações antes de gerar a nova dieta.'
+                    );
+                    return;
+                  }
+                  setStepError(null);
+                  void onSubmitFullAssessment();
+                }}
                 className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2"
               >
                 <Send className="w-4 h-4" />
-                <span>{isSubmitting ? 'Gerando novo plano...' : 'Gerar minha nova dieta calibrada'}</span>
+                <span>{isSubmitting ? 'Gerando novo plano...' : 'Confirmar e gerar minha nova dieta'}</span>
               </button>
             </div>
           </div>

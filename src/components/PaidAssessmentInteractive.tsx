@@ -19,30 +19,66 @@ interface PaidAssessmentInteractiveProps {
   orderId: string;
   onBackToCheckout: () => void;
   onSubmitFullAssessment: () => Promise<void>;
+  onSavePaidProgress?: (
+    stepNumber: number,
+    totalSteps: number,
+    stepLabel: string,
+    currentForm: AssessmentInput
+  ) => void;
   isSubmitting: boolean;
 }
 
-const TOTAL_STEPS = 17;
+const TOTAL_STEPS = 18;
+
+const PAID_STEP_LABELS: Record<number, string> = {
+  1: 'Confirmação de contato (Nome, WhatsApp e E-mail)',
+  2: 'Evolução recente de peso',
+  3: 'Foco principal do plano',
+  4: 'Quantidade de refeições por dia',
+  5: 'Preferência alimentar',
+  6: 'Horário de maior fome',
+  7: 'Gatilhos de fome e rotina emocional',
+  8: 'Horários e rotina diária',
+  9: 'Tempo e estrutura para cozinhar',
+  10: 'Medicamentos em uso',
+  11: 'Alergias e intolerâncias',
+  12: 'Condições clínicas e segurança',
+  13: 'Estrutura do dia a dia e orçamento',
+  14: 'Alimentos preferidos e a evitar',
+  15: 'Experiência com tentativas anteriores',
+  16: 'Principais dificuldades previstas',
+  17: 'Compromisso da primeira semana',
+  18: 'Revisão final e liberação do plano'
+};
 
 const PROGRESS_BY_STEP: Record<number, number> = {
   1: 6,
-  2: 12,
-  3: 18,
-  4: 24,
-  5: 29,
-  6: 35,
-  7: 41,
-  8: 47,
-  9: 53,
-  10: 59,
-  11: 65,
-  12: 71,
-  13: 76,
-  14: 82,
-  15: 88,
-  16: 94,
-  17: 100
+  2: 11,
+  3: 17,
+  4: 22,
+  5: 28,
+  6: 33,
+  7: 39,
+  8: 44,
+  9: 50,
+  10: 56,
+  11: 61,
+  12: 67,
+  13: 72,
+  14: 78,
+  15: 83,
+  16: 89,
+  17: 94,
+  18: 100
 };
+
+function formatBrWhatsappPaid(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 11);
+  if (digits.length <= 2) return digits;
+  if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+  if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+}
 
 export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps> = ({
   step,
@@ -52,32 +88,54 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
   orderId,
   onBackToCheckout,
   onSubmitFullAssessment,
+  onSavePaidProgress,
   isSubmitting
 }) => {
-  const currentStep = Math.min(TOTAL_STEPS, Math.max(1, step));
-  const progressPercent = PROGRESS_BY_STEP[currentStep] ?? 100;
+  const actualStep = Math.min(TOTAL_STEPS, Math.max(1, step));
+  // Mantém as etapas clínicas 2..18 alinhadas aos blocos 1..17 sem risco de deslocamento
+  const currentStep = actualStep - 1;
+  const progressPercent = PROGRESS_BY_STEP[actualStep] ?? 100;
 
   const [stepError, setStepError] = useState<string | null>(null);
-  const [showCustomMeasuresEdit, setShowCustomMeasuresEdit] = useState(false);
-
-  // Rastreia seleção explícita em etapas que possuem valores padrão no schema para evitar pré-seleção visual em fluxos novos
-  const [weightChangeConfirmed, setWeightChangeConfirmed] = useState(false);
-  const [mealCountConfirmed, setMealCountConfirmed] = useState(false);
-  const [dietPrefConfirmed, setDietPrefConfirmed] = useState(false);
-  const [hungerConfirmed, setHungerConfirmed] = useState(false);
-  const [scheduleChoice, setScheduleChoice] = useState<string | null>(null);
-  const [cookConfirmed, setCookConfirmed] = useState(false);
-  const [medsConfirmed, setMedsConfirmed] = useState(Boolean(formData.medications));
-  const [allergiesConfirmed, setAllergiesConfirmed] = useState(Boolean(formData.allergies));
-  const [extraClinicalConfirmed, setExtraClinicalConfirmed] = useState(false);
-  const [structureConfirmed, setStructureConfirmed] = useState(false);
-  const [foodsConfirmed, setFoodsConfirmed] = useState(
-    Boolean(formData.keepFoods || formData.avoidFoods)
+  const [finalReviewConfirmed, setFinalReviewConfirmed] = useState(false);
+  const [showCustomMeasuresEdit, setShowCustomMeasuresEdit] = useState(
+    !formData.weightKg || !formData.heightCm || !formData.targetWeightKg
   );
 
-  const goTo = (next: number) => {
+  // Rastreia seleção explícita; se a sessão foi retomada de etapa posterior, marca etapas anteriores como já respondidas
+  const [weightChangeConfirmed, setWeightChangeConfirmed] = useState(actualStep > 2);
+  const [mealCountConfirmed, setMealCountConfirmed] = useState(actualStep > 4);
+  const [dietPrefConfirmed, setDietPrefConfirmed] = useState(actualStep > 5);
+  const [hungerConfirmed, setHungerConfirmed] = useState(actualStep > 6);
+  const [scheduleChoice, setScheduleChoice] = useState<string | null>(
+    actualStep > 8 ? 'resumed' : null
+  );
+  const [cookConfirmed, setCookConfirmed] = useState(actualStep > 9);
+  const [medsConfirmed, setMedsConfirmed] = useState(Boolean(formData.medications) || actualStep > 10);
+  const [allergiesConfirmed, setAllergiesConfirmed] = useState(
+    Boolean(formData.allergies) || actualStep > 11
+  );
+  const [extraClinicalConfirmed, setExtraClinicalConfirmed] = useState(actualStep > 12);
+  const [structureConfirmed, setStructureConfirmed] = useState(actualStep > 13);
+  const [foodsConfirmed, setFoodsConfirmed] = useState(
+    Boolean(formData.keepFoods || formData.avoidFoods) || actualStep > 14
+  );
+
+  const goToPaidStep = (paidNext: number, latestForm?: AssessmentInput) => {
+    const clamped = Math.min(TOTAL_STEPS, Math.max(1, paidNext));
     setStepError(null);
-    setStep(next);
+    setStep(clamped);
+    onSavePaidProgress?.(
+      clamped,
+      TOTAL_STEPS,
+      PAID_STEP_LABELS[clamped] || `Etapa ${clamped}`,
+      latestForm || formData
+    );
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const goTo = (legacyNext: number) => {
+    goToPaidStep(legacyNext + 1);
   };
 
   const toggleHealthCondition = (condKey: string) => {
@@ -114,6 +172,7 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
         orderId={orderId}
         onBackToCheckout={onBackToCheckout}
         onSubmitFullAssessment={onSubmitFullAssessment}
+        onSavePaidProgress={onSavePaidProgress}
         isSubmitting={isSubmitting}
       />
     );
@@ -125,7 +184,7 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs text-stone-600 tabular-nums">
           <span>
-            Sequência da Avaliação Completa · Pedido <strong>{orderId}</strong>
+            Avaliação Completa Paga · Pedido <strong>{orderId}</strong> · Etapa {actualStep}/{TOTAL_STEPS}
           </span>
           <span className="font-semibold text-stone-800">{progressPercent}%</span>
         </div>
@@ -136,13 +195,200 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
           />
         </div>
         <p className="text-[11px] text-stone-500">
-          Seus dados do Mapeamento Inicial já estão salvos ({formData.memberName}, {formData.weightKg} kg → meta {formData.targetWeightKg} kg). Não vamos repetir perguntas.
+          Seu progresso é salvo automaticamente a cada etapa ({formData.memberName || 'Participante'}, {formData.weightKg} kg → meta {formData.targetWeightKg} kg). Se precisar sair, você retoma exatamente de onde parou.
         </p>
       </div>
 
       {/* Card único focado */}
       <div className="bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 shadow-xs space-y-6">
-        {/* ETAPA 1 — Mudança recente de peso */}
+        {/* ETAPA 1 — Confirmação de Nome + WhatsApp + E-mail logo no início do questionário pago */}
+        {actualStep === 1 && (
+          <div className="space-y-5">
+            <div className="space-y-1.5">
+              <span className="text-xs font-semibold text-[#03422A]">
+                Pagamento confirmado · Seus dados de contato e entrega
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+                Confirme seu nome, WhatsApp e e-mail para começarmos
+              </h2>
+              <p className="text-sm text-stone-600">
+                Puxamos os dados do seu cadastro automaticamente. Confira se está tudo certo — é para este e-mail e WhatsApp que enviaremos seu plano alimentar completo e suporte se precisar retomar depois.
+              </p>
+            </div>
+
+            <div className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                  Nome completo
+                </label>
+                <input
+                  type="text"
+                  value={formData.memberName}
+                  onChange={e => {
+                    setStepError(null);
+                    setFormData(prev => ({ ...prev, memberName: e.target.value }));
+                  }}
+                  placeholder="Seu nome completo"
+                  className="w-full px-4 py-3 rounded-xl border border-stone-300 text-sm text-stone-900 focus:outline-none focus:border-[#03422A]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                  WhatsApp com DDD
+                </label>
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  value={formData.whatsapp}
+                  onChange={e => {
+                    setStepError(null);
+                    setFormData(prev => ({ ...prev, whatsapp: formatBrWhatsappPaid(e.target.value) }));
+                  }}
+                  placeholder="(11) 99999-9999"
+                  className="w-full px-4 py-3 rounded-xl border border-stone-300 text-sm text-stone-900 tabular-nums focus:outline-none focus:border-[#03422A]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                  E-mail para receber seu Plano Alimentar e acessar /cliente
+                </label>
+                <input
+                  type="email"
+                  value={formData.email}
+                  onChange={e => {
+                    setStepError(null);
+                    setFormData(prev => ({ ...prev, email: e.target.value }));
+                  }}
+                  placeholder="voce@email.com"
+                  className="w-full px-4 py-3 rounded-xl border border-stone-300 text-sm text-stone-900 focus:outline-none focus:border-[#03422A]"
+                />
+              </div>
+            </div>
+
+            {/* Resumo das medidas sincronizadas (com opção de ajustar caso tenha comprado por link direto) */}
+            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-stone-800">
+                  Medidas sincronizadas: {formData.weightKg} kg → meta {formData.targetWeightKg} kg · {formData.heightCm} cm · {formData.age} anos
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomMeasuresEdit(prev => !prev)}
+                  className="text-[#03422A] font-semibold underline underline-offset-2"
+                >
+                  {showCustomMeasuresEdit ? 'Ocultar medidas' : 'Ajustar medidas'}
+                </button>
+              </div>
+
+              {showCustomMeasuresEdit && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1 text-xs">
+                  <div>
+                    <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                      Peso atual (kg)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={formData.weightKg || ''}
+                      onChange={e =>
+                        setFormData(prev => ({ ...prev, weightKg: Number(e.target.value) || 0 }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                      Meta (kg)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={formData.targetWeightKg || ''}
+                      onChange={e =>
+                        setFormData(prev => ({
+                          ...prev,
+                          targetWeightKg: Number(e.target.value) || 0
+                        }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                      Altura (cm)
+                    </label>
+                    <input
+                      type="number"
+                      value={formData.heightCm || ''}
+                      onChange={e =>
+                        setFormData(prev => ({ ...prev, heightCm: Number(e.target.value) || 0 }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-stone-600 mb-1">
+                      Idade (anos)
+                    </label>
+                    <input
+                      type="number"
+                      value={formData.age || ''}
+                      onChange={e =>
+                        setFormData(prev => ({ ...prev, age: Number(e.target.value) || 0 }))
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white tabular-nums"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {stepError && (
+              <p className="text-xs text-rose-700 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{stepError}</span>
+              </p>
+            )}
+
+            <div className="pt-2 flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const cleanName = (formData.memberName || '').trim();
+                  const cleanEmail = (formData.email || '').trim();
+                  const cleanWa = (formData.whatsapp || '').replace(/\D/g, '');
+                  if (cleanName.length < 2) {
+                    setStepError('Informe seu nome completo para personalizar o plano.');
+                    return;
+                  }
+                  if (cleanWa.length < 10) {
+                    setStepError('Informe seu WhatsApp com DDD (ex.: 11 99999-9999).');
+                    return;
+                  }
+                  if (!cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+                    setStepError('Informe um e-mail válido para entrega do plano.');
+                    return;
+                  }
+                  const updatedForm: AssessmentInput = {
+                    ...formData,
+                    memberName: cleanName,
+                    email: cleanEmail,
+                    emailConfirmed: true
+                  };
+                  setFormData(updatedForm);
+                  goToPaidStep(2, updatedForm);
+                }}
+                className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold"
+              >
+                Confirmar dados e iniciar questionário
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ETAPA 2 — Mudança recente de peso */}
         {currentStep === 1 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
@@ -198,7 +444,7 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="button"
-                onClick={onBackToCheckout}
+                onClick={() => goToPaidStep(1)}
                 className="px-5 py-2.5 rounded-xl border border-stone-200 text-xs font-semibold text-stone-700 hover:bg-stone-50"
               >
                 Voltar
@@ -1575,34 +1821,54 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
           </div>
         )}
 
-        {/* ETAPA 17 — 100% REVISÃO FINAL & ENVIO DEFINITIVO */}
+        {/* ETAPA 18 — 100% REVISÃO FINAL & CONFIRMAÇÃO OBRIGATÓRIA ANTES DO ENVIO */}
         {currentStep === 17 && (
           <div className="space-y-5">
             <div className="space-y-1.5">
-              <span className="text-xs font-semibold text-[#03422A]">Tudo pronto · 100%</span>
+              <span className="text-xs font-semibold text-[#03422A]">
+                Etapa final · Revise tudo antes de gerar
+              </span>
               <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
-                Revisão final antes de gerar seu Plano Alimentar
+                Confira suas informações e dê um OK final
               </h2>
               <p className="text-sm text-stone-600">
-                Confira o resumo combinado do seu Mapeamento Inicial + respostas finais abaixo.
+                Antes de gerarmos seu Plano Alimentar personalizado, revise seus dados abaixo (inclusive o que você respondeu antes de pausar). Se quiser corrigir qualquer ponto, clique em editar.
               </p>
             </div>
 
             <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 text-xs space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <strong className="text-stone-900">Dados do Mapeamento Inicial</strong>
-                <button
-                  type="button"
-                  onClick={() => setShowCustomMeasuresEdit(!showCustomMeasuresEdit)}
-                  className="text-[#03422A] font-semibold hover:underline"
-                >
-                  {showCustomMeasuresEdit ? 'Fechar edição' : 'Ajustar medidas'}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong className="text-stone-900">1. Contato e Medidas</strong>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => goToPaidStep(1)}
+                    className="text-[#03422A] font-semibold hover:underline"
+                  >
+                    Editar contato
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomMeasuresEdit(!showCustomMeasuresEdit)}
+                    className="text-[#03422A] font-semibold hover:underline"
+                  >
+                    {showCustomMeasuresEdit ? 'Fechar medidas' : 'Ajustar medidas'}
+                  </button>
+                </div>
               </div>
-              <p className="text-stone-700 tabular-nums">
-                {formData.memberName} ({formData.email}) · {formData.age} anos · {formData.heightCm} cm · Atual:{' '}
-                <strong>{formData.weightKg} kg</strong> → Meta: <strong>{formData.targetWeightKg} kg</strong>
-              </p>
+              <div className="space-y-1 text-stone-700 tabular-nums">
+                <p>
+                  <strong>Nome:</strong> {formData.memberName} · <strong>WhatsApp:</strong>{' '}
+                  {formData.whatsapp || 'Não informado'}
+                </p>
+                <p>
+                  <strong>E-mail de entrega:</strong> {formData.email}
+                </p>
+                <p>
+                  <strong>Medidas:</strong> {formData.age} anos · {formData.heightCm} cm · Peso atual:{' '}
+                  <strong>{formData.weightKg} kg</strong> → Meta: <strong>{formData.targetWeightKg} kg</strong>
+                </p>
+              </div>
 
               {showCustomMeasuresEdit && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-stone-200">
@@ -1648,21 +1914,49 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
               )}
             </div>
 
-            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 text-xs space-y-1.5 text-stone-700">
+            <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 text-xs space-y-2 text-stone-700">
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-stone-900">2. Rotina, Cardápio e Saúde</strong>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => goToPaidStep(4)}
+                    className="text-[#03422A] font-semibold hover:underline"
+                  >
+                    Editar cardápio
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => goToPaidStep(10)}
+                    className="text-[#03422A] font-semibold hover:underline"
+                  >
+                    Editar saúde
+                  </button>
+                </div>
+              </div>
               <p>
                 <strong>Cardápio:</strong> {formData.preferredMealCount} refeições/dia · Padrão{' '}
                 {formData.dietaryPreference} · Econômico: {formData.budgetPriority ? 'Sim' : 'Não'}
               </p>
               <p>
                 <strong>Estrutura:</strong> Geladeira fora de casa: {formData.hasFridge ? 'Sim' : 'Não'} · Turnos:{' '}
-                {formData.shiftWorker ? 'Sim' : 'Não'}
+                {formData.shiftWorker ? 'Sim' : 'Não'} · Pico de fome: {formData.hungerPeakTime}
               </p>
               <p>
-                <strong>Alergias:</strong> {formData.allergies || 'Nenhuma'} ·{' '}
-                <strong>Condições:</strong> {(formData.healthConditions || []).join(', ')}
+                <strong>Medicamentos:</strong> {formData.medications || 'Nenhum'} ·{' '}
+                <strong>Alergias:</strong> {formData.allergies || 'Nenhuma'}
               </p>
               <p>
-                <strong>Compromisso Semana 1:</strong> {formData.firstWeekChange}
+                <strong>Condições clínicas:</strong> {(formData.healthConditions || ['nenhuma']).join(', ')}
+              </p>
+              {(formData.keepFoods || formData.avoidFoods) && (
+                <p>
+                  <strong>Alimentos:</strong> Mantém: {formData.keepFoods || '—'} · Evita:{' '}
+                  {formData.avoidFoods || '—'}
+                </p>
+              )}
+              <p>
+                <strong>Compromisso Semana 1:</strong> {formData.firstWeekChange || '—'}
               </p>
             </div>
 
@@ -1681,6 +1975,28 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
                 Se houver alguma condição clínica ou pendência técnica, o caso entra automaticamente na fila do nutricionista EmagreSLIM com prazo máximo de <strong>24 horas corridas</strong>. Caso contrário, seu Plano Alimentar e PDF são liberados na hora.
               </span>
             </div>
+
+            {/* Confirmação explícita (OK) antes de enviar */}
+            <label
+              className={`flex items-start gap-3 p-4 rounded-xl border cursor-pointer transition-colors ${
+                finalReviewConfirmed
+                  ? 'border-[#03422A] bg-emerald-50/70'
+                  : 'border-stone-300 bg-white hover:bg-stone-50'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={finalReviewConfirmed}
+                onChange={e => {
+                  setStepError(null);
+                  setFinalReviewConfirmed(e.target.checked);
+                }}
+                className="mt-0.5 h-4 w-4 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+              />
+              <span className="text-xs text-stone-800 leading-relaxed">
+                <strong>OK, revisei minhas informações:</strong> confirmo que meu contato, medidas, rotina alimentar e dados de saúde acima estão corretos para gerar o meu Plano Alimentar personalizado.
+              </span>
+            </label>
 
             {stepError && (
               <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5">
@@ -1704,6 +2020,12 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => {
+                  if (!finalReviewConfirmed) {
+                    setStepError(
+                      'Marque a caixa acima confirmando que revisou suas informações antes de gerar o plano.'
+                    );
+                    return;
+                  }
                   const sanity = evaluateDataSanityLock({
                     age: formData.age,
                     heightCm: formData.heightCm,
@@ -1724,7 +2046,7 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>GERAR MEU PLANO ALIMENTAR & PDF</span>
+                    <span>CONFIRMAR E GERAR MEU PLANO & PDF</span>
                     <Send className="w-3.5 h-3.5" />
                   </>
                 )}

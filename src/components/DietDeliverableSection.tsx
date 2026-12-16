@@ -286,6 +286,51 @@ export const DietDeliverableSection: React.FC<DietDeliverableSectionProps> = ({
             ))}
           </div>
         )}
+
+        {/* Chás Naturais nos Intervalos + Incentivo ao CháFit 21D */}
+        <div className="p-4 sm:p-5 rounded-xl bg-emerald-50/75 border border-emerald-200/90 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#03422A]">
+                <Leaf className="w-4 h-4 text-[#73AF04] shrink-0" />
+                <span>Chás Naturais Liberados nos Intervalos das Refeições</span>
+              </div>
+              <p className="text-xs text-stone-700 leading-relaxed">
+                Entre uma refeição e outra, você pode consumir <strong>chás naturais sem açúcar</strong> (quentes ou gelados, como hortelã, camomila, hibisco, erva-doce, gengibre ou cavalinha) para potencializar a hidratação, reduzir o inchaço e segurar a vontade de beliscar — sem somar calorias ao seu plano.
+                {hasFluidRestriction
+                  ? ' Atenção: por você possuir restrição hídrica declarada, contabilize qualquer infusão dentro do volume total liberado na sua revisão.'
+                  : ''}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                document
+                  .getElementById('chafit-21d-section')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }}
+              className="px-4 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#A3E635] shrink-0" />
+              <span>
+                {evaluation.includeChaFit21D
+                  ? 'Abrir meu Guia CháFit 21D'
+                  : 'Conhecer o Guia CháFit 21D'}
+              </span>
+            </button>
+          </div>
+
+          <p className="text-[11px] text-stone-600 leading-relaxed border-t border-emerald-200/80 pt-2.5">
+            <strong>Dica Estratégica (CháFit 21D):</strong>{' '}
+            {evaluation.includeChaFit21D
+              ? 'Você já tem o CháFit 21D liberado na sua área do cliente! Combine as infusões de cada período do dia (manhã, tarde e noite) com as 4 etapas de hidratação acima para acelerar o desinchaço.'
+              : 'Quer saber exatamente qual chá tomar de manhã, à tarde e à noite para controlar apetite, retenção e compulsão por doce? O Guia CháFit 21D organiza 21 dias de infusões prontas para combinar com este plano.'}{' '}
+            <span className="text-stone-500">
+              (Gestantes, lactantes, hipertensos, pessoas com condições renais/hepáticas ou em uso contínuo de medicamentos devem confirmar as ervas com médico ou nutricionista.)
+            </span>
+          </p>
+        </div>
       </section>
 
       {/* BLOCO 3: FICHAS DE REFEIÇÃO NO FORMATO POR CLASSES */}

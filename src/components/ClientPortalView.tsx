@@ -43,11 +43,14 @@ import { DietDeliverableSection } from './DietDeliverableSection';
 
 const CLIENT_TOKEN_KEY = 'emagreslim_client_token';
 
-interface PendingPaidDraft {
+export interface PendingPaidDraft {
   orderId: string;
   includeChaFit21D: boolean;
   totalAmountBrl: number;
   updatedAt: string;
+  resumeToken?: string;
+  currentPaidStep?: number;
+  paidStepLabel?: string;
   formData: AssessmentInput | null;
 }
 
@@ -676,7 +679,15 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                   Você tem uma avaliação paga pronta para finalizar!
                 </p>
                 <p className="text-xs text-stone-700">
-                  Pedido <strong className="font-mono">{portalData.pendingDrafts[0].orderId}</strong> confirmado. Clique ao lado para concluir suas respostas e liberar sua dieta.
+                  Pedido <strong className="font-mono">{portalData.pendingDrafts[0].orderId}</strong> confirmado.{' '}
+                  {portalData.pendingDrafts[0].currentPaidStep &&
+                  portalData.pendingDrafts[0].currentPaidStep > 1
+                    ? `Você parou na etapa ${portalData.pendingDrafts[0].currentPaidStep}${
+                        portalData.pendingDrafts[0].paidStepLabel
+                          ? ` (${portalData.pendingDrafts[0].paidStepLabel})`
+                          : ''
+                      } — clique ao lado para continuar exatamente de onde parou.`
+                    : 'Clique ao lado para concluir suas respostas e liberar sua dieta.'}
                 </p>
               </div>
               <button
@@ -684,7 +695,12 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                 onClick={() => onResumePendingOrder(portalData.pendingDrafts[0])}
                 className="px-4 py-2.5 rounded-xl bg-[#03422A] hover:bg-[#02311F] text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
               >
-                <span>Continuar Avaliação</span>
+                <span>
+                  {portalData.pendingDrafts[0].currentPaidStep &&
+                  portalData.pendingDrafts[0].currentPaidStep > 1
+                    ? 'Continuar de onde parei'
+                    : 'Continuar Avaliação'}
+                </span>
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             </div>

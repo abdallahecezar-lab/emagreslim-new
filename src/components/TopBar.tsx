@@ -14,6 +14,7 @@ interface TopBarProps {
   activeTab: AppTab;
   onSelectTab: (tab: AppTab) => void;
   leadsCount: number;
+  pendingPaidQuestionnairesCount?: number;
   pendingReviewsCount: number;
   pendingPayoutsAndRefundsCount?: number;
   emailCount: number;
@@ -31,6 +32,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   onSelectTab,
   leadsCount,
+  pendingPaidQuestionnairesCount = 0,
   pendingReviewsCount,
   pendingPayoutsAndRefundsCount = 0,
   emailCount,
@@ -75,13 +77,21 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={() => onSelectTab('leads_crm')}
-              className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+              className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums inline-flex items-center gap-1.5 ${
                 activeTab === 'leads_crm'
                   ? 'border-[#03422A] text-stone-900 font-semibold'
                   : 'border-transparent text-stone-500 hover:text-stone-900'
               }`}
             >
-              Cadastros ({leadsCount})
+              <span>Cadastros ({leadsCount})</span>
+              {pendingPaidQuestionnairesCount > 0 && (
+                <span
+                  title="Clientes pagos que ainda não concluíram o questionário"
+                  className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] font-bold leading-none"
+                >
+                  {pendingPaidQuestionnairesCount} pago{pendingPaidQuestionnairesCount > 1 ? 's' : ''} pendente{pendingPaidQuestionnairesCount > 1 ? 's' : ''}
+                </span>
+              )}
             </button>
 
             <button

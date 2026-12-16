@@ -1,25 +1,34 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Check,
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Clock,
   Copy,
   Download,
   ExternalLink,
   FileText,
+  Lock,
   Mail,
   MessageCircle,
   PlayCircle,
   Search,
+  ShieldCheck,
   UserPlus,
   Users
 } from 'lucide-react';
 import { BARRIER_EXPLANATIONS, PRESET_SCENARIOS } from '../shared/catalog';
 import { computeFreeMappingAnalysis } from '../shared/clinicalEngine';
 import type { AssessmentInput, AssessmentRecord, LeadRecord, LeadStage } from '../shared/types';
-import { exportAssessmentAnswersPdf, exportFreeMappingPdf } from '../utils/pdfExport';
+import {
+  exportAssessmentAnswersPdf,
+  exportAssessmentPlanPdf,
+  exportFreeMappingPdf,
+  exportOnePageFridgePdf
+} from '../utils/pdfExport';
 
 export interface ManualClientGrantPayload {
   memberName: string;
@@ -38,12 +47,18 @@ interface LeadsCrmViewProps {
   leads: LeadRecord[];
   assessments?: AssessmentRecord[];
   adminToken?: string;
+  initialFilter?: 'all' | 'pending_paid_questionnaire' | LeadStage;
   onOpenAssessment?: (assessmentId: string) => void;
   onCreateManualClient?: (payload: ManualClientGrantPayload) => Promise<void>;
   onGrantLeadAccess?: (lead: LeadRecord, isCourtesy: boolean) => Promise<void>;
+  onRefreshAdminState?: () => void;
 }
 
 const STAGE_LABELS: Record<LeadStage, { label: string; colorClass: string }> = {
+  quiz_em_andamento: {
+    label: 'Quiz em Andamento (Abandonou)',
+    colorClass: 'text-orange-700'
+  },
   lead_gratuito: {
     label: 'Avaliação Grátis (Lead)',
     colorClass: 'text-stone-700'
@@ -92,6 +107,61 @@ function buildLeadFollowupMessage(lead: LeadRecord, paymentUrl: string): string 
   ].join('\n\n');
 }
 
+const PAID_REMINDER_DELAY_MINUTES = 30;
+
+function getPaidReminderWaitState(
+  paidAtIso: string | undefined,
+  nowMs: number
+): { elapsedMin: number; remainingMin: number; unlocked: boolean } {
+  if (!paidAtIso) {
+    return { elapsedMin: PAID_REMINDER_DELAY_MINUTES, remainingMin: 0, unlocked: true };
+  }
+  const ms = Date.parse(paidAtIso);
+  if (!Number.isFinite(ms)) {
+    return { elapsedMin: PAID_REMINDER_DELAY_MINUTES, remainingMin: 0, unlocked: true };
+  }
+  const elapsedMin = Math.max(0, Math.floor((nowMs - ms) / 60_000));
+  const remainingMin = Math.max(0, PAID_REMINDER_DELAY_MINUTES - elapsedMin);
+  return { elapsedMin, remainingMin, unlocked: remainingMin === 0 };
+}
+
+function buildDietDeliveryWhatsappMessage(lead: LeadRecord, asm: AssessmentRecord): string {
+  const firstName = (asm.memberName || lead.memberName || '').trim().split(/\s+/)[0] || '';
+  const welcomeWord = (asm.input?.sex || lead.sex) === 'masculino' ? 'bem-vindo' : 'bem-vinda';
+  const greeting = firstName
+    ? `Olá ${firstName}, seja muito ${welcomeWord} ao EmagreSLIM!`
+    : `Olá, seja muito ${welcomeWord} ao EmagreSLIM!`;
+  return [
+    `${greeting} Você acaba de tomar uma ótima decisão para a sua saúde e para a sua vida.`,
+    'Segue em anexo o seu plano alimentar individualizado (Dieta Completa + Dieta Resumida de 1 página).',
+    'EmagreSLIM, você Slim.'
+  ].join('\n\n');
+}
+
+function buildPaidResumeWhatsappMessage(lead: LeadRecord): string {
+  const firstName = lead.memberName.trim().split(/\s+/)[0] || '';
+  const greeting = firstName ? `Olá ${firstName},` : 'Olá,';
+  const resumeUrl = lead.resumePaidUrl || `${window.location.origin}/cliente`;
+  return [
+    `${greeting} seu pagamento foi confirmado mas ainda não recebemos suas respostas para enviar seu plano individualizado. Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar:`,
+    resumeUrl,
+    'EmagreSLIM, você Slim.'
+  ].join('\n\n');
+}
+
+function buildFreeDropoffWhatsappMessage(lead: LeadRecord): string {
+  const firstName = lead.memberName.trim().split(/\s+/)[0] || 'tudo bem';
+  const stepInfo = lead.lastFreeStep
+    ? ` (etapa ${lead.lastFreeStep}/14${lead.lastFreeStepLabel ? ` - ${lead.lastFreeStepLabel}` : ''})`
+    : '';
+  return [
+    `Olá ${firstName}! Tudo bem? Aqui é da equipe EmagreSLIM.`,
+    `Vi que você começou sua avaliação nutricional gratuita${stepInfo} e não conseguiu finalizar.`,
+    `Ficou com alguma dúvida ou prefere que eu te ajude a concluir por aqui para já receber seu diagnóstico e sua projeção de emagrecimento?`,
+    `Se quiser continuar direto no site: ${window.location.origin}/`
+  ].join('\n\n');
+}
+
 function buildWhatsappUrlFromMessage(phone: string, message: string): string | null {
   const full = normalizeWhatsappDigits(phone);
   if (!full) return null;
@@ -120,6 +190,7 @@ function buildLeadFreeInput(lead: LeadRecord): AssessmentInput {
 }
 
 function formatDateTimePt(iso: string): string {
+  if (!iso) return 'Data anterior';
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
@@ -139,16 +210,48 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   leads,
   assessments = [],
   adminToken,
+  initialFilter,
   onOpenAssessment,
   onCreateManualClient,
-  onGrantLeadAccess
+  onGrantLeadAccess,
+  onRefreshAdminState
 }) => {
   const [search, setSearch] = useState('');
-  const [stageFilter, setStageFilter] = useState<'all' | LeadStage>('all');
+  const [sortBy, setSortBy] = useState<'date_desc' | 'date_asc' | 'name_asc' | 'name_desc'>(
+    'date_desc'
+  );
+  const [stageFilter, setStageFilter] = useState<'all' | 'pending_paid_questionnaire' | LeadStage>(
+    initialFilter || 'all'
+  );
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [expandedLeadId, setExpandedLeadId] = useState<string | null>(null);
   const [waBusyLeadId, setWaBusyLeadId] = useState<string | null>(null);
   const [waErrorByLead, setWaErrorByLead] = useState<Record<string, string>>({});
+  const [recoveryEmailBusyId, setRecoveryEmailBusyId] = useState<string | null>(null);
+  const [recoveryEmailSentId, setRecoveryEmailSentId] = useState<string | null>(null);
+  const [confirmResendKey, setConfirmResendKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [dietReadyByLead, setDietReadyByLead] = useState<
+    Record<
+      string,
+      {
+        assessmentId: string;
+        message: string;
+        waUrl: string | null;
+      }
+    >
+  >({});
+
+  useEffect(() => {
+    if (initialFilter) {
+      setStageFilter(initialFilter);
+    }
+  }, [initialFilter]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
   const [waReadyByLead, setWaReadyByLead] = useState<
     Record<
       string,
@@ -183,6 +286,225 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       barrierInfo?.text ||
         'Estratégia estruturada pelo método EmagreSLIM para combinar saciedade, rotina real e déficit sustentável sem dietas extremas.'
     );
+  };
+
+  const handleSendRecoveryEmail = async (
+    lead: LeadRecord,
+    mode: 'paid_resume' | 'free_dropoff',
+    forceOverride = false
+  ) => {
+    if (!adminToken || !lead.email) return;
+    if (mode === 'paid_resume') {
+      const wait = getPaidReminderWaitState(lead.paidAt, nowMs);
+      if (!wait.unlocked && !forceOverride) {
+        setWaErrorByLead(prev => ({
+          ...prev,
+          [lead.id]: `Trava de 30 minutos ativa: pagamento confirmado há ${wait.elapsedMin} min. Aguarde mais ${wait.remainingMin} min.`
+        }));
+        return;
+      }
+      if (lead.paidReminderSentAt && !forceOverride && confirmResendKey !== `email_${lead.id}`) {
+        setConfirmResendKey(`email_${lead.id}`);
+        return;
+      }
+    }
+
+    setConfirmResendKey(null);
+    setRecoveryEmailBusyId(lead.id);
+    setWaErrorByLead(prev => {
+      const next = { ...prev };
+      delete next[lead.id];
+      return next;
+    });
+    try {
+      const res = await fetch('/api/admin/leads/send-recovery-email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({
+          mode,
+          email: lead.email,
+          memberName: lead.memberName,
+          orderId: lead.orderId,
+          stoppedStep: mode === 'paid_resume' ? lead.lastPaidStep : lead.lastFreeStep,
+          stoppedLabel: mode === 'paid_resume' ? lead.lastPaidStepLabel : lead.lastFreeStepLabel,
+          forceOverride
+        })
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setWaErrorByLead(prev => ({
+          ...prev,
+          [lead.id]: data.error || 'Falha ao enviar e-mail de resgate.'
+        }));
+        return;
+      }
+      setRecoveryEmailSentId(lead.id);
+      onRefreshAdminState?.();
+      setTimeout(() => {
+        setRecoveryEmailSentId(prev => (prev === lead.id ? null : prev));
+      }, 3500);
+    } catch {
+      setWaErrorByLead(prev => ({
+        ...prev,
+        [lead.id]: 'Erro de conexão ao enviar e-mail de resgate.'
+      }));
+    } finally {
+      setRecoveryEmailBusyId(null);
+    }
+  };
+
+  const handleTriggerDietWhatsappAndDownload = async (lead: LeadRecord, asm: AssessmentRecord) => {
+    setWaErrorByLead(prev => {
+      const next = { ...prev };
+      delete next[lead.id];
+      return next;
+    });
+
+    // Trava clínica: nunca libera envio se prescrição estiver bloqueada ou aguardando aprovação
+    if (
+      asm.status !== 'completed' ||
+      asm.engineResult.prescriptionBlocked ||
+      !asm.engineResult.prescription
+    ) {
+      setWaErrorByLead(prev => ({
+        ...prev,
+        [lead.id]:
+          'Trava clínica ativa: esta dieta ainda aguarda aprovação na Fila Clínica e não pode ser enviada.'
+      }));
+      return;
+    }
+
+    // Trava contra duplicidade: exige 2º clique explícito se já foi enviada
+    if (asm.dietWhatsappSentAt && confirmResendKey !== `diet_${lead.id}`) {
+      setConfirmResendKey(`diet_${lead.id}`);
+      return;
+    }
+    setConfirmResendKey(null);
+
+    // 1) Baixa os 2 arquivos (Dieta Completa + Dieta Resumida de 1 página) com intervalo curto para o navegador não bloquear o 2º download
+    exportAssessmentPlanPdf(asm);
+    window.setTimeout(() => {
+      exportOnePageFridgePdf(asm);
+    }, 380);
+
+    // 2) Prepara mensagem e link do WhatsApp
+    const message = buildDietDeliveryWhatsappMessage(lead, asm);
+    const waUrl = buildWhatsappUrlFromMessage(lead.whatsapp || asm.input?.whatsapp || '', message);
+
+    setDietReadyByLead(prev => ({
+      ...prev,
+      [lead.id]: {
+        assessmentId: asm.id,
+        message,
+        waUrl
+      }
+    }));
+
+    // 3) Registra envio no backend (trava de auditoria)
+    if (adminToken) {
+      try {
+        await fetch('/api/admin/leads/mark-whatsapp-sent', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({
+            action: 'diet_delivery',
+            assessmentId: asm.id
+          })
+        });
+        onRefreshAdminState?.();
+      } catch {
+        // Não bloqueia abertura do WhatsApp caso registro falhe
+      }
+    }
+
+    // 4) Abre WhatsApp em nova aba
+    if (waUrl) {
+      const anchor = document.createElement('a');
+      anchor.href = waUrl;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    }
+  };
+
+  const handleTriggerPaidReminderWhatsapp = async (lead: LeadRecord, forceOverride = false) => {
+    setWaErrorByLead(prev => {
+      const next = { ...prev };
+      delete next[lead.id];
+      return next;
+    });
+
+    const wait = getPaidReminderWaitState(lead.paidAt, nowMs);
+    if (!wait.unlocked && !forceOverride) {
+      setWaErrorByLead(prev => ({
+        ...prev,
+        [lead.id]: `Trava de 30 minutos: pagamento confirmado há ${wait.elapsedMin} min. Aguarde mais ${wait.remainingMin} min antes de enviar.`
+      }));
+      return;
+    }
+
+    if (lead.paidReminderSentAt && !forceOverride && confirmResendKey !== `wa_rem_${lead.id}`) {
+      setConfirmResendKey(`wa_rem_${lead.id}`);
+      return;
+    }
+    setConfirmResendKey(null);
+
+    const message = buildPaidResumeWhatsappMessage(lead);
+    const waUrl = buildWhatsappUrlFromMessage(lead.whatsapp, message);
+    if (!waUrl) return;
+
+    // Valida trava no servidor antes de abrir (evita mandar se o cliente acabou de concluir o questionário!)
+    if (adminToken && lead.orderId) {
+      setWaBusyLeadId(lead.id);
+      try {
+        const res = await fetch('/api/admin/leads/mark-whatsapp-sent', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({
+            action: 'paid_reminder',
+            orderId: lead.orderId,
+            forceOverride: Boolean(lead.paidReminderSentAt || forceOverride)
+          })
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          setWaErrorByLead(prev => ({
+            ...prev,
+            [lead.id]: data.error || 'Trava ativada pelo servidor.'
+          }));
+          onRefreshAdminState?.();
+          return;
+        }
+        onRefreshAdminState?.();
+      } catch {
+        setWaErrorByLead(prev => ({
+          ...prev,
+          [lead.id]: 'Erro de conexão ao validar trava de envio no servidor.'
+        }));
+        return;
+      } finally {
+        setWaBusyLeadId(null);
+      }
+    }
+
+    const anchor = document.createElement('a');
+    anchor.href = waUrl;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
   };
 
   const handleTriggerWhatsappWithPaymentLink = async (lead: LeadRecord) => {
@@ -297,6 +619,16 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     }
   };
 
+  const assessmentByOrderId = useMemo(() => {
+    const map = new Map<string, AssessmentRecord>();
+    for (const asm of assessments) {
+      if (asm.orderId && !map.has(asm.orderId)) {
+        map.set(asm.orderId, asm);
+      }
+    }
+    return map;
+  }, [assessments]);
+
   const assessmentByEmail = useMemo(() => {
     const map = new Map<string, AssessmentRecord>();
     for (const asm of assessments) {
@@ -309,19 +641,27 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
   }, [assessments]);
 
   const counts = useMemo(() => {
+    const inProgress = leads.filter(l => l.stage === 'quiz_em_andamento').length;
     const free = leads.filter(l => l.stage === 'lead_gratuito').length;
     const checkout = leads.filter(l => l.stage === 'checkout_iniciado').length;
+    const pendingPaidQuest = leads.filter(
+      l => l.paidQuestionnaireStatus === 'pending_questionnaire'
+    ).length;
     const paid = leads.filter(
       l => l.stage === 'cliente_pago' || l.stage === 'cliente_com_chafit'
     ).length;
     const chafit = leads.filter(l => l.stage === 'cliente_com_chafit').length;
-    return { total: leads.length, free, checkout, paid, chafit };
+    return { total: leads.length, inProgress, free, checkout, pendingPaidQuest, paid, chafit };
   }, [leads]);
 
   const filteredLeads = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return leads.filter(lead => {
-      if (stageFilter !== 'all' && lead.stage !== stageFilter) return false;
+    const list = leads.filter(lead => {
+      if (stageFilter === 'pending_paid_questionnaire') {
+        if (lead.paidQuestionnaireStatus !== 'pending_questionnaire') return false;
+      } else if (stageFilter !== 'all' && lead.stage !== stageFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         lead.memberName.toLowerCase().includes(q) ||
@@ -330,7 +670,34 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         (lead.orderId || '').toLowerCase().includes(q)
       );
     });
-  }, [leads, search, stageFilter]);
+
+    const getTimeMs = (lead: LeadRecord): number => {
+      const ms = Date.parse(lead.updatedAt || lead.createdAt || '');
+      return Number.isFinite(ms) ? ms : 0;
+    };
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'date_asc') {
+        const ta = getTimeMs(a);
+        const tb = getTimeMs(b);
+        if (ta === 0 && tb !== 0) return 1;
+        if (tb === 0 && ta !== 0) return -1;
+        return ta - tb;
+      }
+      if (sortBy === 'name_asc') {
+        return (a.memberName || '').localeCompare(b.memberName || '', 'pt-BR', {
+          sensitivity: 'base'
+        });
+      }
+      if (sortBy === 'name_desc') {
+        return (b.memberName || '').localeCompare(a.memberName || '', 'pt-BR', {
+          sensitivity: 'base'
+        });
+      }
+      // Padrão: date_desc (mais recentes primeiro)
+      return getTimeMs(b) - getTimeMs(a);
+    });
+  }, [leads, search, stageFilter, sortBy]);
 
   const handleCopyEmail = async (id: string, email: string) => {
     try {
@@ -348,6 +715,9 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       'Email',
       'WhatsApp',
       'Estagio',
+      'Status_Questionario_Pago',
+      'Etapa_Onde_Parou',
+      'Link_Retomada_Pago',
       'Pedido',
       'Valor_BRL',
       'Peso_Atual_kg',
@@ -358,11 +728,20 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
     ];
     const rows = filteredLeads.map(l => {
       const barrierTitle = BARRIER_EXPLANATIONS[l.primaryBarrier]?.title || l.primaryBarrier || '';
+      const stoppedAt =
+        l.paidQuestionnaireStatus === 'pending_questionnaire'
+          ? `Pago Etapa ${l.lastPaidStep || 1}/${l.paidTotalSteps || 18} (${l.lastPaidStepLabel || ''})`
+          : l.stage === 'quiz_em_andamento' && l.lastFreeStep
+            ? `Gratis Etapa ${l.lastFreeStep}/14 (${l.lastFreeStepLabel || ''})`
+            : '';
       return [
         sanitizeCsvCell(l.memberName),
         sanitizeCsvCell(l.email),
         sanitizeCsvCell(l.whatsapp),
         sanitizeCsvCell(STAGE_LABELS[l.stage]?.label || l.stage),
+        sanitizeCsvCell(l.paidQuestionnaireStatus || ''),
+        sanitizeCsvCell(stoppedAt),
+        sanitizeCsvCell(l.resumePaidUrl || ''),
         sanitizeCsvCell(l.orderId || ''),
         sanitizeCsvCell(l.totalAmountBrl ?? ''),
         sanitizeCsvCell(l.weightKg || ''),
@@ -560,17 +939,31 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         )}
 
         {/* Contadores */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200">
             <span className="text-xs text-stone-500 block">Total de Cadastros</span>
             <p className="text-2xl font-serif font-semibold text-stone-900 tabular-nums mt-0.5">
               {counts.total}
             </p>
           </div>
+          <div className="p-4 rounded-xl bg-orange-50/70 border border-orange-200">
+            <span className="text-xs text-orange-800 font-medium block">Pararam no Quiz</span>
+            <p className="text-2xl font-serif font-semibold text-orange-900 tabular-nums mt-0.5">
+              {counts.inProgress}
+            </p>
+          </div>
           <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200">
-            <span className="text-xs text-stone-500 block">Apenas Avaliação Grátis</span>
+            <span className="text-xs text-stone-500 block">Avaliação Grátis</span>
             <p className="text-2xl font-serif font-semibold text-stone-900 tabular-nums mt-0.5">
               {counts.free}
+            </p>
+          </div>
+          <div className="p-4 rounded-xl bg-amber-50 border border-amber-300">
+            <span className="text-xs text-amber-900 font-semibold block">
+              Pagos · Falta Questionário
+            </span>
+            <p className="text-2xl font-serif font-semibold text-amber-950 tabular-nums mt-0.5">
+              {counts.pendingPaidQuest}
             </p>
           </div>
           <div className="p-4 rounded-xl bg-[#03422A]/5 border border-[#03422A]/20">
@@ -579,31 +972,46 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               {counts.paid}
             </p>
           </div>
-          <div className="p-4 rounded-xl bg-[#03422A]/5 border border-[#03422A]/20">
-            <span className="text-xs text-[#03422A] font-medium block">Com CháFit 21D</span>
-            <p className="text-2xl font-serif font-semibold text-[#03422A] tabular-nums mt-0.5">
-              {counts.chafit}
-            </p>
-          </div>
         </div>
 
-        {/* Busca e Filtros */}
+        {/* Busca, Ordenação e Filtros */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              placeholder="Buscar por nome, e-mail, WhatsApp ou pedido..."
-              className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-stone-300 text-xs text-stone-900 focus:outline-none focus:border-[#03422A]"
-            />
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-1 max-w-2xl">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                placeholder="Buscar por nome, e-mail, WhatsApp ou pedido..."
+                className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-stone-300 text-xs text-stone-900 focus:outline-none focus:border-[#03422A]"
+              />
+            </div>
+
+            <div className="relative shrink-0">
+              <ArrowUpDown className="w-3.5 h-3.5 text-stone-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <select
+                aria-label="Ordenar cadastros"
+                value={sortBy}
+                onChange={e =>
+                  setSortBy(e.target.value as 'date_desc' | 'date_asc' | 'name_asc' | 'name_desc')
+                }
+                className="w-full sm:w-auto pl-8 pr-7 py-2 rounded-lg border border-stone-300 bg-white text-xs font-medium text-stone-800 focus:outline-none focus:border-[#03422A]"
+              >
+                <option value="date_desc">Data: mais recente → mais antiga</option>
+                <option value="date_asc">Data: mais antiga → mais recente</option>
+                <option value="name_asc">Ordem alfabética (A → Z)</option>
+                <option value="name_desc">Ordem alfabética (Z → A)</option>
+              </select>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-1 p-1 bg-stone-100 rounded-lg border border-stone-200">
             {(
               [
                 { id: 'all', label: 'Todos' },
+                { id: 'pending_paid_questionnaire', label: `Pagos · Falta Questionário (${counts.pendingPaidQuest})` },
+                { id: 'quiz_em_andamento', label: `Pararam no Quiz (${counts.inProgress})` },
                 { id: 'lead_gratuito', label: 'Leads Grátis' },
                 { id: 'checkout_iniciado', label: 'Checkout Pendente' },
                 { id: 'cliente_pago', label: 'Pagos (R$ 67,90)' },
@@ -646,13 +1054,34 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
               <tbody className="divide-y divide-stone-200/80">
                 {filteredLeads.map(lead => {
                   const stageMeta = STAGE_LABELS[lead.stage] || STAGE_LABELS.lead_gratuito;
-                  const hasValidWa = Boolean(normalizeWhatsappDigits(lead.whatsapp));
+                  const matchedAsm =
+                    (lead.orderId ? assessmentByOrderId.get(lead.orderId) : undefined) ||
+                    assessmentByEmail.get(lead.email.trim().toLowerCase());
+                  const effectiveWhatsapp = lead.whatsapp || matchedAsm?.input?.whatsapp || '';
+                  const hasValidWa = Boolean(normalizeWhatsappDigits(effectiveWhatsapp));
                   const waReady = waReadyByLead[lead.id];
+                  const dietReady = dietReadyByLead[lead.id];
                   const waError = waErrorByLead[lead.id];
                   const barrierInfo = BARRIER_EXPLANATIONS[lead.primaryBarrier];
                   const barrierTitle = barrierInfo?.title || lead.primaryBarrier || '—';
-                  const matchedAsm = assessmentByEmail.get(lead.email.trim().toLowerCase());
                   const isExpanded = expandedLeadId === lead.id;
+
+                  const isPaidStage =
+                    lead.stage === 'cliente_pago' || lead.stage === 'cliente_com_chafit';
+                  const isPendingPaidQuest = lead.paidQuestionnaireStatus === 'pending_questionnaire';
+                  const hasReleasedDiet = Boolean(
+                    matchedAsm &&
+                      matchedAsm.status === 'completed' &&
+                      !matchedAsm.engineResult.prescriptionBlocked &&
+                      matchedAsm.engineResult.prescription
+                  );
+                  const isAwaitingClinicalReview = Boolean(
+                    matchedAsm &&
+                      (matchedAsm.status === 'awaiting_review' ||
+                        matchedAsm.status === 'awaiting_member_clarification')
+                  );
+                  const wait30 = getPaidReminderWaitState(lead.paidAt, nowMs);
+                  const dietSentAt = matchedAsm?.dietWhatsappSentAt || lead.dietWhatsappSentAt;
 
                   return (
                     <React.Fragment key={lead.id}>
@@ -671,7 +1100,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                           </p>
                           <p className="text-stone-700 tabular-nums flex items-center gap-1.5">
                             <MessageCircle className="w-3.5 h-3.5 text-[#03422A] shrink-0" />
-                            <span>{lead.whatsapp || 'Não informado'}</span>
+                            <span>{effectiveWhatsapp || 'Não informado'}</span>
                           </p>
                         </td>
 
@@ -689,12 +1118,72 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                           </p>
                         </td>
 
-                        <td className="py-3 px-3">
+                        <td className="py-3 px-3 space-y-1">
                           <p className={`font-semibold ${stageMeta.colorClass}`}>
                             {stageMeta.label}
                           </p>
+                          {isPendingPaidQuest && (
+                            <div className="space-y-1">
+                              <p className="inline-block px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-[11px] font-semibold text-amber-950">
+                                Falta finalizar · Etapa {lead.lastPaidStep || 1}/{lead.paidTotalSteps || 18}
+                                {lead.lastPaidStepLabel ? ` (${lead.lastPaidStepLabel})` : ''}
+                              </p>
+                              {!wait30.unlocked ? (
+                                <p className="text-[11px] font-medium text-amber-800 flex items-center gap-1">
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    Trava 30 min: pagou há {wait30.elapsedMin} min (libera em{' '}
+                                    {wait30.remainingMin} min)
+                                  </span>
+                                </p>
+                              ) : lead.paidReminderSentAt ? (
+                                <p className="text-[11px] font-medium text-emerald-800 flex items-center gap-1">
+                                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                                  <span>
+                                    Lembrete enviado em {formatDateTimePt(lead.paidReminderSentAt)} (
+                                    {lead.paidReminderChannel === 'whatsapp'
+                                      ? 'WhatsApp'
+                                      : lead.paidReminderChannel === 'auto_email'
+                                        ? 'E-mail auto 30m'
+                                        : 'E-mail'}
+                                    )
+                                  </span>
+                                </p>
+                              ) : (
+                                <p className="text-[11px] font-semibold text-amber-900 flex items-center gap-1">
+                                  <Clock className="w-3 h-3 shrink-0" />
+                                  <span>Liberado (+30 min) · pronto para lembrete</span>
+                                </p>
+                              )}
+                            </div>
+                          )}
+                          {!isPendingPaidQuest && isPaidStage && hasReleasedDiet && (
+                            <div className="space-y-1">
+                              <p className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 border border-emerald-300 text-[11px] font-semibold text-[#03422A]">
+                                <ShieldCheck className="w-3 h-3 shrink-0" />
+                                <span>Dieta pronta (Completa + Resumida)</span>
+                              </p>
+                              {dietSentAt && (
+                                <p className="text-[11px] font-medium text-emerald-800">
+                                  Enviada no WhatsApp em {formatDateTimePt(dietSentAt)}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                          {!isPendingPaidQuest && isPaidStage && isAwaitingClinicalReview && (
+                            <p className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-[11px] font-semibold text-amber-950">
+                              <Lock className="w-3 h-3 shrink-0" />
+                              <span>Dieta bloqueada · Aguardando Fila Clínica</span>
+                            </p>
+                          )}
+                          {lead.stage === 'quiz_em_andamento' && lead.lastFreeStep && (
+                            <p className="inline-block px-2 py-0.5 rounded bg-orange-100 border border-orange-200 text-[11px] font-medium text-orange-900">
+                              Parou na etapa {lead.lastFreeStep}/14
+                              {lead.lastFreeStepLabel ? ` · ${lead.lastFreeStepLabel}` : ''}
+                            </p>
+                          )}
                           {lead.orderId && (
-                            <p className="text-[11px] font-mono text-stone-500 tabular-nums mt-0.5">
+                            <p className="text-[11px] font-mono text-stone-500 tabular-nums">
                               {lead.orderId}
                             </p>
                           )}
@@ -702,42 +1191,261 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
 
                         <td className="py-3 px-3 text-right">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadLeadFreePdf(lead)}
-                              title="Baixar o PDF da avaliação gratuita desta pessoa"
-                              className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>Aval. Grátis (PDF)</span>
-                            </button>
+                            {/* CASO 1: CLIENTE PAGO COM DIETA PRONTA E LIBERADA (ENVIO WHATSAPP + 2 PDFS) */}
+                            {!isPendingPaidQuest && isPaidStage && hasReleasedDiet && matchedAsm && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleTriggerDietWhatsappAndDownload(lead, matchedAsm)
+                                  }
+                                  title="Baixa automaticamente a Dieta Completa + Dieta Resumida e abre o WhatsApp com a mensagem de boas-vindas pronta"
+                                  className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 whitespace-nowrap ${
+                                    confirmResendKey === `diet_${lead.id}`
+                                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                                      : dietSentAt
+                                        ? 'border border-[#03422A] bg-emerald-50 hover:bg-emerald-100 text-[#03422A]'
+                                        : 'bg-[#03422A] hover:bg-[#02311F] text-white'
+                                  }`}
+                                >
+                                  <MessageCircle className="w-3.5 h-3.5" />
+                                  <span>
+                                    {confirmResendKey === `diet_${lead.id}`
+                                      ? 'Já enviada — Confirmar reenvio?'
+                                      : dietSentAt
+                                        ? 'Reenviar Dieta (WhatsApp + 2 PDFs)'
+                                        : 'WhatsApp + 2 PDFs (Enviar Dieta)'}
+                                  </span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </button>
 
-                            {hasValidWa && (
-                              <button
-                                type="button"
-                                disabled={waBusyLeadId === lead.id}
-                                onClick={() => void handleTriggerWhatsappWithPaymentLink(lead)}
-                                title="Gera o link de pagamento vinculado a este cliente e abre o WhatsApp com o resumo da avaliação e o link de compra"
-                                className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5" />
-                                <span>
-                                  {waBusyLeadId === lead.id ? 'Gerando link...' : 'WhatsApp + Link'}
-                                </span>
-                                <ExternalLink className="w-3 h-3" />
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => exportAssessmentPlanPdf(matchedAsm)}
+                                  title="Baixar somente o PDF da Dieta Completa"
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Dieta Completa</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => exportOnePageFridgePdf(matchedAsm)}
+                                  title="Baixar somente o PDF da Dieta Resumida (1 página)"
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#73AF04] bg-white hover:bg-[#73AF04]/10 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Dieta Resumida</span>
+                                </button>
+                              </>
                             )}
 
-                            {onGrantLeadAccess && (
-                              <button
-                                type="button"
-                                onClick={() => void onGrantLeadAccess(lead, true)}
-                                title="Dar baixa como cortesia e abrir o questionário completo para preencher para este cliente"
-                                className="px-2.5 py-1.5 rounded-lg bg-[#73AF04] hover:bg-[#5E9103] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
-                              >
-                                <PlayCircle className="w-3.5 h-3.5" />
-                                <span>Liberar Dieta</span>
-                              </button>
+                            {/* CASO 1B: CLIENTE PAGO AGUARDANDO APROVAÇÃO NA FILA CLÍNICA (ENVIO BLOQUEADO POR SEGURANÇA) */}
+                            {!isPendingPaidQuest &&
+                              isPaidStage &&
+                              isAwaitingClinicalReview &&
+                              matchedAsm &&
+                              onOpenAssessment && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenAssessment(matchedAsm.id)}
+                                  title="Trava clínica: revise e aprove o prontuário na Fila Clínica para liberar o envio da dieta"
+                                  className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Lock className="w-3.5 h-3.5" />
+                                  <span>Aprovar Dieta na Fila Clínica</span>
+                                </button>
+                              )}
+
+                            {/* CASO 2: CLIENTE PAGO QUE AINDA NÃO PREENCHEU O QUESTIONÁRIO (COM TRAVA DE 30 MIN + DUPLICIDADE) */}
+                            {isPendingPaidQuest && lead.resumePaidUrl && (
+                              <>
+                                {!wait30.unlocked ? (
+                                  <span
+                                    title="Trava de segurança: aguarde 30 minutos após o pagamento para evitar enviar cobrança enquanto o cliente ainda está preenchendo"
+                                    className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-not-allowed"
+                                  >
+                                    <Clock className="w-3.5 h-3.5" />
+                                    <span>Aguardar {wait30.remainingMin} min (trava 30m)</span>
+                                  </span>
+                                ) : (
+                                  <>
+                                    {hasValidWa && (
+                                      <button
+                                        type="button"
+                                        disabled={waBusyLeadId === lead.id}
+                                        onClick={() => void handleTriggerPaidReminderWhatsapp(lead)}
+                                        title="Valida a trava no servidor e abre o WhatsApp com a mensagem oficial e link para preencher o questionário"
+                                        className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 ${
+                                          confirmResendKey === `wa_rem_${lead.id}`
+                                            ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                                            : lead.paidReminderSentAt
+                                              ? 'border border-amber-500 bg-amber-50 hover:bg-amber-100 text-amber-950'
+                                              : 'bg-amber-600 hover:bg-amber-700 text-white'
+                                        }`}
+                                      >
+                                        <MessageCircle className="w-3.5 h-3.5" />
+                                        <span>
+                                          {waBusyLeadId === lead.id
+                                            ? 'Validando trava...'
+                                            : confirmResendKey === `wa_rem_${lead.id}`
+                                              ? 'Já enviado — Confirmar reenvio?'
+                                              : lead.paidReminderSentAt
+                                                ? 'Reenviar WhatsApp (Link)'
+                                                : 'WhatsApp Lembrete (Link)'}
+                                        </span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                    {adminToken && lead.email && (
+                                      <button
+                                        type="button"
+                                        disabled={recoveryEmailBusyId === lead.id}
+                                        onClick={() =>
+                                          void handleSendRecoveryEmail(
+                                            lead,
+                                            'paid_resume',
+                                            confirmResendKey === `email_${lead.id}`
+                                          )
+                                        }
+                                        title="Envia por e-mail a mensagem oficial com o link para preencher o questionário pago"
+                                        className="px-2.5 py-1.5 rounded-lg border border-amber-500 bg-white hover:bg-amber-50 disabled:opacity-50 text-amber-900 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        {recoveryEmailSentId === lead.id ? (
+                                          <>
+                                            <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                            <span>E-mail enviado!</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Mail className="w-3.5 h-3.5" />
+                                            <span>
+                                              {recoveryEmailBusyId === lead.id
+                                                ? 'Enviando...'
+                                                : confirmResendKey === `email_${lead.id}`
+                                                  ? 'Confirmar reenvio E-mail?'
+                                                  : lead.paidReminderSentAt
+                                                    ? 'Reenviar E-mail'
+                                                    : 'E-mail Lembrete'}
+                                            </span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyEmail(`${lead.id}_resume`, lead.resumePaidUrl || '')
+                                  }
+                                  className="px-2.5 py-1.5 rounded-lg border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-950 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  {copiedId === `${lead.id}_resume` ? (
+                                    <>
+                                      <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                      <span>Link copiado</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="w-3.5 h-3.5" />
+                                      <span>Copiar link pago</span>
+                                    </>
+                                  )}
+                                </button>
+                              </>
+                            )}
+
+                            {/* CASO 3: LEAD NÃO PAGO (QUIZ EM ANDAMENTO / GRÁTIS / CHECKOUT PENDENTE) */}
+                            {!isPaidStage && (
+                              <>
+                                {lead.stage === 'quiz_em_andamento' && (
+                                  <>
+                                    {hasValidWa && (
+                                      <a
+                                        href={
+                                          buildWhatsappUrlFromMessage(
+                                            effectiveWhatsapp,
+                                            buildFreeDropoffWhatsappMessage(lead)
+                                          ) || '#'
+                                        }
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        title="Chama no WhatsApp para ajudar esta pessoa que parou no meio do questionário gratuito"
+                                        className="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <MessageCircle className="w-3.5 h-3.5" />
+                                        <span>Resgatar no WhatsApp</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                    {adminToken && lead.email && (
+                                      <button
+                                        type="button"
+                                        disabled={recoveryEmailBusyId === lead.id}
+                                        onClick={() => void handleSendRecoveryEmail(lead, 'free_dropoff')}
+                                        title="Envia um e-mail convidando a concluir a avaliação gratuita e baixar o PDF"
+                                        className="px-2.5 py-1.5 rounded-lg border border-orange-400 bg-orange-50 hover:bg-orange-100 disabled:opacity-50 text-orange-950 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        {recoveryEmailSentId === lead.id ? (
+                                          <>
+                                            <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                            <span>E-mail enviado!</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Mail className="w-3.5 h-3.5" />
+                                            <span>
+                                              {recoveryEmailBusyId === lead.id
+                                                ? 'Enviando...'
+                                                : 'E-mail Resgate'}
+                                            </span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleDownloadLeadFreePdf(lead)}
+                                  title="Baixar o PDF da avaliação gratuita desta pessoa"
+                                  className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>Aval. Grátis (PDF)</span>
+                                </button>
+
+                                {hasValidWa && (
+                                  <button
+                                    type="button"
+                                    disabled={waBusyLeadId === lead.id}
+                                    onClick={() => void handleTriggerWhatsappWithPaymentLink(lead)}
+                                    title="Gera o link de pagamento vinculado a este cliente e abre o WhatsApp com o resumo da avaliação e o link de compra"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <MessageCircle className="w-3.5 h-3.5" />
+                                    <span>
+                                      {waBusyLeadId === lead.id ? 'Gerando link...' : 'WhatsApp + Link'}
+                                    </span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </button>
+                                )}
+
+                                {onGrantLeadAccess && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void onGrantLeadAccess(lead, true)}
+                                    title="Dar baixa como cortesia e abrir o questionário completo para preencher para este cliente"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#73AF04] hover:bg-[#5E9103] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <PlayCircle className="w-3.5 h-3.5" />
+                                    <span>Liberar Dieta</span>
+                                  </button>
+                                )}
+                              </>
                             )}
 
                             <button
@@ -780,6 +1488,74 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                           </div>
                         </td>
                       </tr>
+
+                      {dietReady && matchedAsm && (
+                        <tr className="bg-emerald-50/90">
+                          <td colSpan={5} className="px-4 py-3">
+                            <div className="space-y-2 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="font-semibold text-[#03422A]">
+                                  Os 2 PDFs foram baixados (Dieta Completa + Dieta Resumida) · Basta anexar na conversa do WhatsApp!
+                                </p>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {dietReady.waUrl && (
+                                    <a
+                                      href={dietReady.waUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="px-3.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                                    >
+                                      <MessageCircle className="w-3.5 h-3.5" />
+                                      <span>
+                                        Abrir WhatsApp de {lead.memberName.trim().split(/\s+/)[0]}
+                                      </span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => exportAssessmentPlanPdf(matchedAsm)}
+                                    className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>Baixar Dieta Completa</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => exportOnePageFridgePdf(matchedAsm)}
+                                    className="px-2.5 py-1.5 rounded-lg border border-[#73AF04] bg-white hover:bg-[#73AF04]/10 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>Baixar Dieta Resumida</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleCopyEmail(`${lead.id}_diet_msg`, dietReady.message)
+                                    }
+                                    className="px-2.5 py-1.5 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-800 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    {copiedId === `${lead.id}_diet_msg` ? (
+                                      <>
+                                        <Check className="w-3.5 h-3.5 text-[#03422A]" />
+                                        <span>Mensagem copiada</span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Copy className="w-3.5 h-3.5" />
+                                        <span>Copiar mensagem</span>
+                                      </>
+                                    )}
+                                  </button>
+                                </div>
+                              </div>
+                              <p className="p-2.5 rounded-lg bg-white border border-emerald-200 text-stone-700 leading-relaxed whitespace-pre-line break-words">
+                                {dietReady.message}
+                              </p>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
 
                       {(waReady || waError) && (
                         <tr className="bg-emerald-50/70">
@@ -932,13 +1708,33 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                   </h4>
                                   {matchedAsm && (
                                     <div className="flex flex-wrap items-center gap-1.5">
+                                      {hasReleasedDiet && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => exportAssessmentPlanPdf(matchedAsm)}
+                                            className="px-2.5 py-1 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 text-[11px]"
+                                          >
+                                            <Download className="w-3 h-3" />
+                                            <span>Dieta Completa</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => exportOnePageFridgePdf(matchedAsm)}
+                                            className="px-2.5 py-1 rounded-lg border border-[#73AF04] bg-white hover:bg-[#73AF04]/10 text-[#03422A] font-semibold inline-flex items-center gap-1 text-[11px]"
+                                          >
+                                            <Download className="w-3 h-3" />
+                                            <span>Dieta Resumida</span>
+                                          </button>
+                                        </>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={() => exportAssessmentAnswersPdf(matchedAsm)}
                                         className="px-2.5 py-1 rounded-lg border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 font-semibold inline-flex items-center gap-1 text-[11px]"
                                       >
                                         <FileText className="w-3 h-3" />
-                                        <span>Baixar PDF Respostas</span>
+                                        <span>PDF Respostas</span>
                                       </button>
                                       {onOpenAssessment && (
                                         <button
@@ -946,7 +1742,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                           onClick={() => onOpenAssessment(matchedAsm.id)}
                                           className="px-2.5 py-1 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 text-[11px]"
                                         >
-                                          <span>Abrir Prontuário Completo</span>
+                                          <span>Abrir Prontuário</span>
                                         </button>
                                       )}
                                     </div>

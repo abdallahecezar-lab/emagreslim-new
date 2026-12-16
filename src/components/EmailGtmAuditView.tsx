@@ -77,6 +77,15 @@ const MARKETING_PRESETS: Array<{
     ctaUrl: '/blog'
   },
   {
+    label: 'Resgate: Pararam no Quiz Grátis',
+    audience: 'quiz_incomplete',
+    subject: '{{nome}}, faltou pouquinho para liberar seu PDF gratuito EmagreSLIM',
+    bodyText:
+      'Olá {{nome}},\n\nVi que você começou sua avaliação nutricional gratuita no EmagreSLIM, mas não chegou até o final.\n\nEm menos de 60 segundos você conclui as últimas perguntas e já recebe gratuitamente:\n- Sua meta diária de calorias e hidratação\n- Seu gráfico real de projeção de emagrecimento até o peso-meta\n- Seu relatório personalizado em PDF para baixar na hora\n\nClique no botão abaixo para retomar e desbloquear o seu resultado gratuito.',
+    ctaLabel: 'Finalizar minha Avaliação Grátis',
+    ctaUrl: '/'
+  },
+  {
     label: 'Lembrete de Reavaliação (Clientes)',
     audience: 'paid_only',
     subject: '{{nome}}, hora de ajustar sua dieta para continuar evoluindo',
@@ -90,6 +99,7 @@ const MARKETING_PRESETS: Array<{
 const AUDIENCE_LABELS: Record<MarketingAudience, string> = {
   all: 'Todos os contatos (Leads + Clientes)',
   leads_only: 'Apenas quem fez Avaliação Grátis (Leads)',
+  quiz_incomplete: 'Pararam no Quiz Grátis (Abandono)',
   paid_only: 'Apenas Clientes Pagos'
 };
 
@@ -125,32 +135,47 @@ export const EmailGtmAuditView: React.FC<EmailGtmAuditViewProps> = ({
 
   const audienceStats = useMemo(() => {
     const unsubSet = new Set(unsubscribedEmails.map(e => e.trim().toLowerCase()).filter(Boolean));
-    const unique = new Map<string, boolean>();
+    const unique = new Map<string, { isPaid: boolean; completedFree: boolean; quizIncomplete: boolean }>();
     for (const lead of leads) {
       const email = String(lead.email || '').trim().toLowerCase();
       if (!email || !email.includes('@')) continue;
       const isPaid = lead.stage === 'cliente_pago' || lead.stage === 'cliente_com_chafit';
-      unique.set(email, Boolean(unique.get(email) || isPaid));
+      const isIncomplete = lead.stage === 'quiz_em_andamento';
+      const isCompletedFree = lead.stage === 'lead_gratuito' || lead.stage === 'checkout_iniciado';
+      const prev = unique.get(email);
+      unique.set(email, {
+        isPaid: Boolean(prev?.isPaid || isPaid),
+        completedFree: Boolean(prev?.completedFree || isCompletedFree),
+        quizIncomplete: Boolean(prev?.quizIncomplete || isIncomplete)
+      });
     }
 
     let allActive = 0;
     let leadsActive = 0;
+    let quizIncompleteActive = 0;
     let paidActive = 0;
     let unsubscribedMatched = 0;
 
-    for (const [email, isPaid] of unique.entries()) {
+    for (const [email, flags] of unique.entries()) {
       if (unsubSet.has(email)) {
         unsubscribedMatched += 1;
         continue;
       }
       allActive += 1;
-      if (isPaid) paidActive += 1;
-      else leadsActive += 1;
+      if (flags.isPaid) {
+        paidActive += 1;
+      } else {
+        leadsActive += 1;
+        if (flags.quizIncomplete && !flags.completedFree) {
+          quizIncompleteActive += 1;
+        }
+      }
     }
 
     return {
       allActive,
       leadsActive,
+      quizIncompleteActive,
       paidActive,
       unsubscribedCount: Math.max(unsubscribedMatched, unsubSet.size)
     };
@@ -161,7 +186,9 @@ export const EmailGtmAuditView: React.FC<EmailGtmAuditViewProps> = ({
       ? audienceStats.allActive
       : campaignAudience === 'leads_only'
         ? audienceStats.leadsActive
-        : audienceStats.paidActive;
+        : campaignAudience === 'quiz_incomplete'
+          ? audienceStats.quizIncompleteActive
+          : audienceStats.paidActive;
 
   const handleApplyPreset = (preset: (typeof MARKETING_PRESETS)[number]) => {
     setCampaignAudience(preset.audience);
@@ -343,6 +370,9 @@ export const EmailGtmAuditView: React.FC<EmailGtmAuditViewProps> = ({
                     </option>
                     <option value="leads_only">
                       Apenas Avaliação Grátis / Leads ({audienceStats.leadsActive})
+                    </option>
+                    <option value="quiz_incomplete">
+                      Pararam no Quiz Grátis / Abandono ({audienceStats.quizIncompleteActive})
                     </option>
                     <option value="paid_only">
                       Apenas Clientes Pagos ({audienceStats.paidActive})

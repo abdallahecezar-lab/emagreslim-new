@@ -22,7 +22,11 @@ import { PRESET_SCENARIOS } from '../shared/catalog';
 import type { AssessmentInput, AssessmentRecord } from '../shared/types';
 import { exportAssessmentPlanPdf, exportOnePageFridgePdf } from '../utils/pdfExport';
 import { DietDeliverableSection } from './DietDeliverableSection';
-import { FreeAssessmentInteractive, FreeResultOfferSection } from './FreeAssessmentInteractive';
+import {
+  FreeAssessmentInteractive,
+  FreeResultOfferSection,
+  type PendingPaidOrderPayload
+} from './FreeAssessmentInteractive';
 import { LandingPageSection } from './LandingPageSection';
 import { PaidAssessmentInteractive } from './PaidAssessmentInteractive';
 
@@ -31,6 +35,7 @@ export type JourneyStep =
   | 'free_mapping'
   | 'free_result'
   | 'reassessment_offer'
+  | 'payment_pending_sync'
   | 'checkout_auth'
   | 'paid_6_blocks'
   | 'paid_deliverables';
@@ -49,6 +54,16 @@ interface MemberJourneyViewProps {
   isEmailVerified: boolean;
   setIsEmailVerified: (verified: boolean) => void;
   orderId: string;
+  pendingPaymentOrderId?: string;
+  isCheckingPendingPayment?: boolean;
+  onManualVerifyPendingOrder?: () => Promise<void>;
+  onResumePaidOrder?: (order: PendingPaidOrderPayload) => void;
+  onSavePaidProgress?: (
+    stepNumber: number,
+    totalSteps: number,
+    stepLabel: string,
+    currentForm: AssessmentInput
+  ) => void;
   includeChaFit21D: boolean;
   paidTotalBrl: number;
   currentEvaluation: AssessmentRecord | null;
@@ -91,6 +106,11 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
   isEmailVerified,
   setIsEmailVerified,
   orderId,
+  pendingPaymentOrderId,
+  isCheckingPendingPayment = false,
+  onManualVerifyPendingOrder,
+  onResumePaidOrder,
+  onSavePaidProgress,
   includeChaFit21D,
   paidTotalBrl,
   currentEvaluation,
@@ -193,13 +213,15 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
                   ? 'Leitura Inicial e Próximo Passo'
                   : journeyStep === 'reassessment_offer'
                     ? 'Reavaliação Nutricional'
-                    : journeyStep === 'checkout_auth'
-                      ? 'Confirmação de E-mail'
-                      : journeyStep === 'paid_6_blocks'
-                        ? formData.journeyType === 'reassessment'
-                          ? 'Questionário de Reavaliação'
-                          : 'Avaliação Completa'
-                        : 'Entregáveis Oficiais'}
+                    : journeyStep === 'payment_pending_sync'
+                      ? 'Confirmando Pagamento'
+                      : journeyStep === 'checkout_auth'
+                        ? 'Confirmação de E-mail'
+                        : journeyStep === 'paid_6_blocks'
+                          ? formData.journeyType === 'reassessment'
+                            ? 'Questionário de Reavaliação'
+                            : 'Avaliação Completa'
+                          : 'Entregáveis Oficiais'}
             </strong>
           </span>
         </div>
@@ -220,6 +242,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
           setFormData={setFormData}
           onCompleteFreeMapping={onCompleteFreeMapping}
           onConfirmReturningProfile={onConfirmReturningProfile}
+          onResumePaidOrder={onResumePaidOrder}
           onOpenClientPortal={onBackToClientPortal}
           onBackToLanding={() => setJourneyStep('home_landing')}
           isSubmitting={isSubmitting}
@@ -406,6 +429,61 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
         </section>
       )}
 
+      {/* ETAPA 03C: AGUARDANDO COMPENSAÇÃO DO PAGAMENTO (PIX / CARTÃO EM ANÁLISE) */}
+      {journeyStep === 'payment_pending_sync' && (
+        <section className="max-w-2xl mx-auto bg-white border border-stone-200 rounded-2xl p-6 sm:p-10 shadow-xs space-y-6">
+          <div className="space-y-2 border-b border-stone-200 pb-4">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#03422A]">
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>
+                Sincronizando pagamento · Pedido{' '}
+                <strong className="font-mono">{pendingPaymentOrderId || orderId}</strong>
+              </span>
+            </div>
+            <h2 className="text-2xl sm:text-3xl font-serif font-semibold text-stone-900">
+              Aguardando confirmação do seu pagamento
+            </h2>
+            <p className="text-sm text-stone-600 leading-relaxed">
+              Não precisa refazer a avaliação gratuita! Estamos verificando automaticamente a compensação do seu PIX ou cartão junto ao Mercado Pago. Assim que confirmar, você entrará direto no <strong>Questionário Completo Pago</strong>.
+            </p>
+          </div>
+
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 space-y-1.5 leading-relaxed">
+            <p className="font-semibold text-[#03422A]">
+              Verificação automática ativa a cada poucos segundos
+            </p>
+            <p>
+              Se você acabou de pagar no aplicativo do banco, clique no botão abaixo para verificar imediatamente. Também enviamos automaticamente o link direto do seu questionário pago para o seu e-mail assim que o pagamento é aprovado.
+            </p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
+            {onBackToClientPortal && (
+              <button
+                type="button"
+                onClick={onBackToClientPortal}
+                className="px-4 py-3 rounded-xl border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 text-xs font-semibold"
+              >
+                Acessar Área do Cliente (/cliente)
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={isCheckingPendingPayment}
+              onClick={() => void onManualVerifyPendingOrder?.()}
+              className="flex-1 sm:flex-initial px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>
+                {isCheckingPendingPayment
+                  ? 'Verificando pagamento...'
+                  : 'Já paguei — Liberar questionário agora'}
+              </span>
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* ETAPA 04: CHECKOUT & CONFIRMAÇÃO DE TITULARIDADE DE E-MAIL */}
       {journeyStep === 'checkout_auth' && (
         <section className="max-w-2xl mx-auto bg-white border border-stone-200 rounded-xl p-6 sm:p-8 space-y-6">
@@ -476,7 +554,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
       {/* ETAPA 05: SEQUÊNCIA CONTÍNUA DE PERGUNTAS (MESMO DESIGN DO MAPEAMENTO INICIAL, SEM REPETIR PERGUNTAS) */}
       {journeyStep === 'paid_6_blocks' && (
         <PaidAssessmentInteractive
-          key={freeQuizSessionKey}
+          key={`${freeQuizSessionKey}_${orderId}`}
           step={paidBlock}
           setStep={setPaidBlock}
           formData={formData}
@@ -484,6 +562,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
           orderId={orderId}
           onBackToCheckout={() => setJourneyStep('checkout_auth')}
           onSubmitFullAssessment={onSubmitFullAssessment}
+          onSavePaidProgress={onSavePaidProgress}
           isSubmitting={isSubmitting}
         />
       )}
@@ -877,7 +956,7 @@ export const MemberJourneyView: React.FC<MemberJourneyViewProps> = ({
 
           {/* ENTREGA LIBERADA OU UPSELL OPCIONAL PÓS-COMPRA — CHÁFIT 21D */}
           {!currentEvaluation.engineResult.emergencyRedirect && (
-            <div className="pt-2">
+            <div id="chafit-21d-section" className="pt-2 scroll-mt-24">
               {currentEvaluation.includeChaFit21D || includeChaFit21D ? (
                 <div className="bg-white border border-[#03422A]/30 rounded-2xl p-6 sm:p-7 space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
