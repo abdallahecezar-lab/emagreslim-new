@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   Download,
+  Edit3,
   ExternalLink,
   FileText,
   Lock,
@@ -49,7 +50,7 @@ interface LeadsCrmViewProps {
   assessments?: AssessmentRecord[];
   adminToken?: string;
   initialFilter?: 'all' | 'pending_paid_questionnaire' | LeadStage;
-  onOpenAssessment?: (assessmentId: string) => void;
+  onOpenAssessment?: (assessmentId: string, initialTab?: 'decision' | 'answers' | 'edit') => void;
   onCreateManualClient?: (payload: ManualClientGrantPayload) => Promise<void>;
   onGrantLeadAccess?: (lead: LeadRecord, isCourtesy: boolean) => Promise<void>;
   onResumeManualOrder?: (lead: LeadRecord) => Promise<void>;
@@ -1276,6 +1277,18 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                   <Download className="w-3.5 h-3.5" />
                                   <span>Dieta Resumida</span>
                                 </button>
+
+                                {onOpenAssessment && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenAssessment(matchedAsm.id, 'edit')}
+                                    title="Cancelar esta dieta, corrigir alergias/intolerâncias ou dados errados e gerar uma nova dieta"
+                                    className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>Editar / Refazer Dieta</span>
+                                  </button>
+                                )}
                               </>
                             )}
 
@@ -1821,13 +1834,23 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                         <span>PDF Respostas</span>
                                       </button>
                                       {onOpenAssessment && (
-                                        <button
-                                          type="button"
-                                          onClick={() => onOpenAssessment(matchedAsm.id)}
-                                          className="px-2.5 py-1 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 text-[11px]"
-                                        >
-                                          <span>Abrir Prontuário</span>
-                                        </button>
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => onOpenAssessment(matchedAsm.id, 'edit')}
+                                            className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold inline-flex items-center gap-1 text-[11px]"
+                                          >
+                                            <Edit3 className="w-3 h-3" />
+                                            <span>Cancelar / Editar Dieta</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => onOpenAssessment(matchedAsm.id, 'answers')}
+                                            className="px-2.5 py-1 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 text-[11px]"
+                                          >
+                                            <span>Abrir Prontuário</span>
+                                          </button>
+                                        </>
                                       )}
                                     </div>
                                   )}

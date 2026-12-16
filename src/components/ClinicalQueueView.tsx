@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   ClipboardList,
   Clock,
@@ -44,8 +45,23 @@ interface ClinicalQueueViewProps {
     assessmentId: string,
     payload: Record<string, unknown>
   ) => Promise<void>;
+  onCancelDiet?: (assessmentId: string) => Promise<void>;
   onDeleteAssessment?: (assessmentId: string) => Promise<void>;
+  initialDetailTab?: 'decision' | 'answers' | 'edit';
+  initialDetailTabKey?: number;
 }
+
+const ADMIN_HEALTH_CONDITION_OPTIONS: Array<{ key: string; label: string }> = [
+  { key: 'nenhuma', label: 'Nenhuma condição clínica' },
+  { key: 'diabetes_tipo_1', label: 'Diabetes Tipo 1' },
+  { key: 'diabetes_tipo_2', label: 'Diabetes Tipo 2' },
+  { key: 'hipertensao', label: 'Hipertensão Arterial' },
+  { key: 'doenca_renal', label: 'Doença Renal' },
+  { key: 'doenca_hepatica', label: 'Doença Hepática' },
+  { key: 'doenca_cardiaca', label: 'Doença Cardíaca' },
+  { key: 'doenca_gi_ativa', label: 'Doença Gastrointestinal Ativa' },
+  { key: 'cancer_tratamento', label: 'Câncer em Tratamento' }
+];
 
 const DEFAULT_MANUAL_PLAN = `• Café da Manhã (06:30): 1 Pão francês (50g · TACO Cód. 72) + 2 Ovos cozidos (90g · TACO Cód. 475) + Café sem açúcar.
 • Lanche da Manhã (09:30): 1 Banana prata (65g · TACO Cód. 176) + 2 col. sopa de Aveia (30g · TACO Cód. 14).
@@ -61,12 +77,19 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   onSendClarification,
   onApproveAndRelease,
   onUpdatePatientInput,
-  onDeleteAssessment
+  onCancelDiet,
+  onDeleteAssessment,
+  initialDetailTab,
+  initialDetailTabKey
 }) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'completed'>('all');
-  const [detailTab, setDetailTab] = useState<'decision' | 'answers' | 'edit'>('decision');
+  const [detailTab, setDetailTab] = useState<'decision' | 'answers' | 'edit'>(
+    initialDetailTab || 'decision'
+  );
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [confirmCancelDietId, setConfirmCancelDietId] = useState<string | null>(null);
+  const [isCancellingDiet, setIsCancellingDiet] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [clarificationText, setClarificationText] = useState('');
   const [crn, setCrn] = useState('CRN-3 00000');
@@ -76,7 +99,7 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   const [manualPlanText, setManualPlanText] = useState(DEFAULT_MANUAL_PLAN);
   const [clinicalNote, setClinicalNote] = useState('');
 
-  // Estado de edição de cadastro (correção de erros de digitação / dados incomuns)
+  // Estado de edição de cadastro (correção de erros / alergias / intolerâncias / geração de nova dieta)
   const [editMemberName, setEditMemberName] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editWhatsapp, setEditWhatsapp] = useState('');
@@ -89,9 +112,21 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   const [editWaterLiters, setEditWaterLiters] = useState('');
   const [editMedications, setEditMedications] = useState('');
   const [editAllergies, setEditAllergies] = useState('');
+  const [editIntolerances, setEditIntolerances] = useState('');
+  const [editDietaryPreference, setEditDietaryPreference] = useState<'onivoro' | 'vegetariano' | 'vegano'>('onivoro');
+  const [editPreferredMealCount, setEditPreferredMealCount] = useState<3 | 4 | 5 | 6>(5);
+  const [editHungerPeakTime, setEditHungerPeakTime] = useState<'manha' | 'almoco' | 'tarde_noite' | 'madrugada_pos_turno'>('tarde_noite');
+  const [editHealthConditions, setEditHealthConditions] = useState<string[]>(['nenhuma']);
+  const [editPregnantOrBreastfeeding, setEditPregnantOrBreastfeeding] = useState(false);
+  const [editBariatricHistory, setEditBariatricHistory] = useState(false);
+  const [editFluidRestriction, setEditFluidRestriction] = useState(false);
+  const [editHasFridge, setEditHasFridge] = useState(true);
+  const [editHasMicrowave, setEditHasMicrowave] = useState(true);
+  const [editBudgetPriority, setEditBudgetPriority] = useState(false);
   const [editKeepFoods, setEditKeepFoods] = useState('');
   const [editAvoidFoods, setEditAvoidFoods] = useState('');
   const [releaseIfEligible, setReleaseIfEligible] = useState(true);
+  const [resendPlanEmail, setResendPlanEmail] = useState(true);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const filteredAssessments = useMemo(() => {
@@ -120,6 +155,12 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
   );
 
   useEffect(() => {
+    if (initialDetailTab) {
+      setDetailTab(initialDetailTab);
+    }
+  }, [initialDetailTab, initialDetailTabKey]);
+
+  useEffect(() => {
     if (!selectedAssessment) return;
     const inp = selectedAssessment.input;
     setEditMemberName(inp.memberName || '');
@@ -134,10 +175,51 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
     setEditWaterLiters(String(inp.waterIntakeLiters ?? 2));
     setEditMedications(inp.medications || '');
     setEditAllergies(inp.allergies || '');
+    setEditIntolerances(inp.intolerances || '');
+    setEditDietaryPreference(
+      inp.dietaryPreference === 'vegetariano' || inp.dietaryPreference === 'vegano'
+        ? inp.dietaryPreference
+        : 'onivoro'
+    );
+    const mealCount = Number(inp.preferredMealCount);
+    setEditPreferredMealCount(
+      mealCount === 3 || mealCount === 4 || mealCount === 5 || mealCount === 6 ? mealCount : 5
+    );
+    setEditHungerPeakTime(
+      inp.hungerPeakTime === 'manha' ||
+        inp.hungerPeakTime === 'almoco' ||
+        inp.hungerPeakTime === 'tarde_noite' ||
+        inp.hungerPeakTime === 'madrugada_pos_turno'
+        ? inp.hungerPeakTime
+        : 'tarde_noite'
+    );
+    setEditHealthConditions(
+      Array.isArray(inp.healthConditions) && inp.healthConditions.length > 0
+        ? inp.healthConditions
+        : ['nenhuma']
+    );
+    setEditPregnantOrBreastfeeding(Boolean(inp.pregnantOrBreastfeeding));
+    setEditBariatricHistory(Boolean(inp.bariatricHistory));
+    setEditFluidRestriction(Boolean(inp.fluidRestriction));
+    setEditHasFridge(inp.hasFridge !== false);
+    setEditHasMicrowave(inp.hasMicrowave !== false);
+    setEditBudgetPriority(Boolean(inp.budgetPriority));
     setEditKeepFoods(inp.keepFoods || '');
     setEditAvoidFoods(inp.avoidFoods || '');
     setReleaseIfEligible(true);
-  }, [selectedAssessment?.id, selectedAssessment?.editedByAdminAt]);
+    setResendPlanEmail(true);
+    setConfirmCancelDietId(null);
+  }, [selectedAssessment?.id, selectedAssessment?.editedByAdminAt, selectedAssessment?.status]);
+
+  const toggleEditHealthCondition = (key: string) => {
+    setEditHealthConditions(prev => {
+      if (key === 'nenhuma') return ['nenhuma'];
+      const withoutNone = prev.filter(c => c !== 'nenhuma');
+      const exists = withoutNone.includes(key);
+      const updated = exists ? withoutNone.filter(c => c !== key) : [...withoutNone, key];
+      return updated.length === 0 ? ['nenhuma'] : updated;
+    });
+  };
 
   const handleSavePatientEdit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -157,9 +239,21 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
         waterIntakeLiters: Number(editWaterLiters),
         medications: editMedications.trim(),
         allergies: editAllergies.trim(),
+        intolerances: editIntolerances.trim(),
+        dietaryPreference: editDietaryPreference,
+        preferredMealCount: editPreferredMealCount,
+        hungerPeakTime: editHungerPeakTime,
+        healthConditions: editHealthConditions,
+        pregnantOrBreastfeeding: editPregnantOrBreastfeeding,
+        bariatricHistory: editBariatricHistory,
+        fluidRestriction: editFluidRestriction,
+        hasFridge: editHasFridge,
+        hasMicrowave: editHasMicrowave,
+        budgetPriority: editBudgetPriority,
         keepFoods: editKeepFoods.trim(),
         avoidFoods: editAvoidFoods.trim(),
-        releaseIfEligible
+        releaseIfEligible,
+        resendPlanEmail
       });
       setDetailTab('decision');
     } finally {
@@ -453,6 +547,48 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {onCancelDiet && selectedAssessment.status === 'completed' && (
+                  confirmCancelDietId === selectedAssessment.id ? (
+                    <div className="flex items-center gap-1.5 bg-amber-50 border border-amber-300 rounded-lg px-2 py-1">
+                      <button
+                        type="button"
+                        disabled={isCancellingDiet}
+                        onClick={async () => {
+                          setIsCancellingDiet(true);
+                          try {
+                            await onCancelDiet(selectedAssessment.id);
+                            setConfirmCancelDietId(null);
+                            setDetailTab('edit');
+                          } finally {
+                            setIsCancellingDiet(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold transition-colors disabled:opacity-50"
+                      >
+                        {isCancellingDiet ? 'Cancelando...' : 'Confirmar cancelamento e editar'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isCancellingDiet}
+                        onClick={() => setConfirmCancelDietId(null)}
+                        className="px-2 py-1 rounded-md border border-stone-300 bg-white hover:bg-stone-50 text-stone-700 text-xs font-medium"
+                      >
+                        Voltar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmCancelDietId(selectedAssessment.id)}
+                      title="Cancela e bloqueia a dieta atual para o paciente, abrindo o formulário para corrigir os dados e gerar uma nova dieta"
+                      className="px-3 py-1.5 rounded-lg border border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      <span>Cancelar Dieta e Editar</span>
+                    </button>
+                  )
+                )}
+
                 <button
                   type="button"
                   onClick={() => exportAssessmentAnswersPdf(selectedAssessment)}
@@ -728,7 +864,7 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                 <div className="p-4 rounded-xl bg-[#F9F8F4] border border-stone-200 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-serif font-semibold text-sm text-stone-900">
-                      Corrigir Cadastro e Recalcular Plano Clínico
+                      Corrigir Informações da Avaliação e Gerar Nova Dieta
                     </h4>
                     {selectedAssessment.editedByAdminAt && (
                       <span className="text-[11px] font-mono text-stone-500 tabular-nums">
@@ -737,8 +873,31 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                     )}
                   </div>
                   <p className="text-stone-600 leading-relaxed">
-                    Use esta aba para corrigir erros de digitação confirmados com o cliente (ex: peso, altura, idade, água ou contato). Ao salvar, o motor clínico EmagreSLIM recalcula automaticamente TMB, calorias, proteínas e cardápio.
+                    Use esta aba se o paciente esqueceu alguma alergia, intolerância, condição de saúde ou errou algum dado. Ao salvar, o sistema recalcula automaticamente calorias, proteínas, cardápio e substitui o plano anterior.
                   </p>
+                  {selectedAssessment.status === 'completed' && onCancelDiet && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        <strong>Dieta atual está ativa na Área do Cliente.</strong> Você pode cancelá-la agora para bloquear o acesso enquanto edita, ou salvar abaixo para já substituí-la pela nova dieta.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isCancellingDiet}
+                        onClick={async () => {
+                          setIsCancellingDiet(true);
+                          try {
+                            await onCancelDiet(selectedAssessment.id);
+                          } finally {
+                            setIsCancellingDiet(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-md bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+                      >
+                        <Ban className="w-3 h-3" />
+                        <span>{isCancellingDiet ? 'Cancelando...' : 'Cancelar Dieta Atual Agora'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -865,7 +1024,145 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Alergias, Intolerâncias e Preferências Alimentares */}
+                <div className="p-3.5 rounded-xl bg-white border border-stone-200 space-y-3">
+                  <p className="font-semibold text-stone-900">
+                    Alergias, Intolerâncias e Estrutura Alimentar
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">
+                        Alergias alimentares (ex: ovo, peixe, amendoim, leite)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Nenhuma ou listar separadas por vírgula"
+                        value={editAllergies}
+                        onChange={e => setEditAllergies(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">
+                        Intolerâncias alimentares (ex: lactose, glúten)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Nenhuma ou listar (lactose, glúten, frutose...)"
+                        value={editIntolerances}
+                        onChange={e => setEditIntolerances(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">Preferência alimentar</label>
+                      <select
+                        value={editDietaryPreference}
+                        onChange={e =>
+                          setEditDietaryPreference(
+                            e.target.value as 'onivoro' | 'vegetariano' | 'vegano'
+                          )
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                      >
+                        <option value="onivoro">Onívoro (come de tudo)</option>
+                        <option value="vegetariano">Vegetariano (sem carnes)</option>
+                        <option value="vegano">Vegano (100% vegetal)</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block font-medium text-stone-700 mb-1">Nº de refeições</label>
+                        <select
+                          value={editPreferredMealCount}
+                          onChange={e =>
+                            setEditPreferredMealCount(Number(e.target.value) as 3 | 4 | 5 | 6)
+                          }
+                          className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                        >
+                          <option value={3}>3 refeições</option>
+                          <option value={4}>4 refeições</option>
+                          <option value={5}>5 refeições</option>
+                          <option value={6}>6 refeições</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-medium text-stone-700 mb-1">Pico de fome</label>
+                        <select
+                          value={editHungerPeakTime}
+                          onChange={e =>
+                            setEditHungerPeakTime(
+                              e.target.value as
+                                | 'manha'
+                                | 'almoco'
+                                | 'tarde_noite'
+                                | 'madrugada_pos_turno'
+                            )
+                          }
+                          className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                        >
+                          <option value="manha">Manhã</option>
+                          <option value="almoco">Almoço</option>
+                          <option value="tarde_noite">Tarde / Noite</option>
+                          <option value="madrugada_pos_turno">Madrugada / Pós-turno</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">Alimentos que faz questão de manter</label>
+                      <input
+                        type="text"
+                        value={editKeepFoods}
+                        onChange={e => setEditKeepFoods(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-stone-700 mb-1">Alimentos que evita / não come</label>
+                      <input
+                        type="text"
+                        value={editAvoidFoods}
+                        onChange={e => setEditAvoidFoods(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-4 pt-1">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editHasFridge}
+                        onChange={e => setEditHasFridge(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Tem geladeira no trabalho/rotina</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editHasMicrowave}
+                        onChange={e => setEditHasMicrowave(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Tem micro-ondas para aquecer</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editBudgetPriority}
+                        onChange={e => setEditBudgetPriority(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Priorizar alimentos mais econômicos</span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Condições Clínicas e Medicamentos */}
+                <div className="p-3.5 rounded-xl bg-white border border-stone-200 space-y-3">
+                  <p className="font-semibold text-stone-900">
+                    Condições Clínicas, Segurança e Medicamentos
+                  </p>
                   <div>
                     <label className="block font-medium text-stone-700 mb-1">Medicamentos / Suplementos</label>
                     <input
@@ -876,45 +1173,87 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block font-medium text-stone-700 mb-1">Alergias declaradas</label>
-                    <input
-                      type="text"
-                      value={editAllergies}
-                      onChange={e => setEditAllergies(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
-                    />
+                    <label className="block font-medium text-stone-700 mb-1.5">
+                      Condições de saúde declaradas
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ADMIN_HEALTH_CONDITION_OPTIONS.map(opt => {
+                        const active = editHealthConditions.includes(opt.key);
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => toggleEditHealthCondition(opt.key)}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors ${
+                              active
+                                ? 'border-[#03422A] bg-[#03422A] text-white font-semibold'
+                                : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div>
-                    <label className="block font-medium text-stone-700 mb-1">Alimentos que faz questão de manter</label>
-                    <input
-                      type="text"
-                      value={editKeepFoods}
-                      onChange={e => setEditKeepFoods(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium text-stone-700 mb-1">Alimentos que evita / não come</label>
-                    <input
-                      type="text"
-                      value={editAvoidFoods}
-                      onChange={e => setEditAvoidFoods(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs"
-                    />
+                  <div className="flex flex-wrap gap-4 pt-1">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editPregnantOrBreastfeeding}
+                        onChange={e => setEditPregnantOrBreastfeeding(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Gestação / Amamentação</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editBariatricHistory}
+                        onChange={e => setEditBariatricHistory(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Histórico de Cirurgia Bariátrica</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={editFluidRestriction}
+                        onChange={e => setEditFluidRestriction(e.target.checked)}
+                        className="rounded border-stone-300 text-[#03422A]"
+                      />
+                      <span>Restrição hídrica médica</span>
+                    </label>
                   </div>
                 </div>
 
-                <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={releaseIfEligible}
-                    onChange={e => setReleaseIfEligible(e.target.checked)}
-                    className="mt-0.5 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
-                  />
-                  <span className="text-stone-800 leading-relaxed">
-                    <strong>Liberar plano e enviar por e-mail automaticamente se ficar elegível</strong> (se ainda houver agravantes clínicos ou valores fora de faixa, permanecerá na fila de revisão).
-                  </span>
-                </label>
+                <div className="space-y-2">
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={releaseIfEligible}
+                      onChange={e => setReleaseIfEligible(e.target.checked)}
+                      className="mt-0.5 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+                    />
+                    <span className="text-stone-800 leading-relaxed">
+                      <strong>Gerar e liberar nova dieta automaticamente se ficar elegível</strong> (se houver condição clínica crítica ou alergia que exija revisão manual, ficará na fila para sua aprovação).
+                    </span>
+                  </label>
+
+                  {releaseIfEligible && (
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl bg-white border border-stone-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={resendPlanEmail}
+                        onChange={e => setResendPlanEmail(e.target.checked)}
+                        className="mt-0.5 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+                      />
+                      <span className="text-stone-700 leading-relaxed">
+                        Enviar automaticamente o e-mail com a <strong>nova dieta atualizada</strong> para o paciente assim que ela for gerada.
+                      </span>
+                    </label>
+                  )}
+                </div>
 
                 <div className="flex justify-end gap-2 pt-1">
                   <button
@@ -930,7 +1269,7 @@ export const ClinicalQueueView: React.FC<ClinicalQueueViewProps> = ({
                     className="px-5 py-2.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold flex items-center gap-2 disabled:opacity-60"
                   >
                     <Save className="w-4 h-4" />
-                    <span>{isSavingEdit ? 'Recalculando...' : 'Salvar Alterações e Recalcular Plano'}</span>
+                    <span>{isSavingEdit ? 'Gerando nova dieta...' : 'Salvar Correções e Gerar Nova Dieta'}</span>
                   </button>
                 </div>
               </form>

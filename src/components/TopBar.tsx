@@ -2,6 +2,7 @@ import React from 'react';
 import emagreslimLogo from '../assets/images/emagreslim-logo.png';
 
 export type AppTab =
+  | 'dashboard'
   | 'lead_journey'
   | 'leads_crm'
   | 'nutritionist_panel'
@@ -62,6 +63,18 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {isAdminAuthenticated && (
           <nav className="flex items-center gap-5 overflow-x-auto no-scrollbar text-xs sm:text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => onSelectTab('dashboard')}
+              className={`py-5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'dashboard'
+                  ? 'border-[#03422A] text-stone-900 font-semibold'
+                  : 'border-transparent text-stone-500 hover:text-stone-900'
+              }`}
+            >
+              Dashboard
+            </button>
+
             <button
               type="button"
               onClick={() => onSelectTab('lead_journey')}
