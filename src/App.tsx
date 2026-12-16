@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, ExternalLink, MessageCircle } from 'lucide-react';
 import { AdminBlogView } from './components/AdminBlogView';
 import { AdminCouponsAffiliatesView } from './components/AdminCouponsAffiliatesView';
 import { AdminLoginView } from './components/AdminLoginView';
@@ -9,6 +9,7 @@ import { ClientPortalView } from './components/ClientPortalView';
 import { ClinicalQueueView } from './components/ClinicalQueueView';
 import { EmailGtmAuditView } from './components/EmailGtmAuditView';
 import { LeadsCrmView, type ManualClientGrantPayload } from './components/LeadsCrmView';
+import type { PendingPaidOrderPayload } from './components/FreeAssessmentInteractive';
 import { MemberJourneyView, type JourneyStep } from './components/MemberJourneyView';
 import { TopBar, type AppTab } from './components/TopBar';
 import { PRESET_SCENARIOS } from './shared/catalog';
@@ -24,6 +25,7 @@ import type {
   EmailOutboxItem,
   GtmAuditEvent,
   LeadRecord,
+  LeadStage,
   MarketingCampaignRecord,
   RefundRequestRecord
 } from './shared/types';
@@ -52,10 +54,48 @@ interface AdminServerState {
 const ADMIN_TOKEN_KEY = 'emagreslim_admin_token';
 const PENDING_DRAFT_KEY = 'emagreslim_pending_draft';
 const PENDING_EVALUATION_KEY = 'emagreslim_pending_evaluation';
+const ACTIVE_ORDER_ID_KEY = 'emagreslim_active_order_id';
+const ACTIVE_RESUME_TOKEN_KEY = 'emagreslim_active_resume_token';
+const ACTIVE_PAID_STEP_KEY = 'emagreslim_active_paid_step';
+const ACTIVE_PAID_FORM_KEY = 'emagreslim_active_paid_form';
 const PURCHASE_FIRED_PREFIX = 'emagreslim_purchase_fired_';
 const REFERRAL_CODE_KEY = 'emagreslim_ref_code';
 const REFERRAL_EXP_KEY = 'emagreslim_ref_exp';
 const REFERRAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function persistActivePaidSession(
+  orderIdVal: string,
+  tokenVal?: string,
+  stepVal?: number,
+  formVal?: AssessmentInput | null
+) {
+  if (typeof window === 'undefined' || !orderIdVal) return;
+  try {
+    localStorage.setItem(ACTIVE_ORDER_ID_KEY, orderIdVal);
+    if (tokenVal) localStorage.setItem(ACTIVE_RESUME_TOKEN_KEY, tokenVal);
+    if (typeof stepVal === 'number' && stepVal >= 1) {
+      localStorage.setItem(ACTIVE_PAID_STEP_KEY, String(stepVal));
+    }
+    if (formVal) {
+      localStorage.setItem(ACTIVE_PAID_FORM_KEY, JSON.stringify(formVal));
+    }
+  } catch {
+    // Ignora caso storage privado esteja bloqueado
+  }
+}
+
+function clearActivePaidSession() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(ACTIVE_ORDER_ID_KEY);
+    localStorage.removeItem(ACTIVE_RESUME_TOKEN_KEY);
+    localStorage.removeItem(ACTIVE_PAID_STEP_KEY);
+    localStorage.removeItem(ACTIVE_PAID_FORM_KEY);
+    localStorage.removeItem(PENDING_DRAFT_KEY);
+  } catch {
+    // Ignora
+  }
+}
 
 function extractBlogSlug(pathname: string): string | null {
   if (!pathname.startsWith('/blog/')) return null;
@@ -155,6 +195,9 @@ export default function App() {
   const [formData, setFormData] = useState<AssessmentInput>(BLANK_ASSESSMENT_INPUT);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [orderId, setOrderId] = useState('');
+  const [resumeToken, setResumeToken] = useState('');
+  const [pendingPaymentOrderId, setPendingPaymentOrderId] = useState('');
+  const [isCheckingPendingPayment, setIsCheckingPendingPayment] = useState(false);
   const [includeChaFit21D, setIncludeChaFit21D] = useState(false);
   const [paidTotalBrl, setPaidTotalBrl] = useState(67.9);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -178,6 +221,9 @@ export default function App() {
   const [selectedReviewId, setSelectedReviewId] = useState<string>('ASM-2026-0142');
   const [isLoadingState, setIsLoadingState] = useState(false);
   const [freeQuizSessionKey, setFreeQuizSessionKey] = useState(1);
+  const [crmInitialFilter, setCrmInitialFilter] = useState<
+    'all' | 'pending_paid_questionnaire' | LeadStage
+  >('all');
 
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [nowTick, setNowTick] = useState(Date.now());
@@ -263,131 +309,172 @@ export default function App() {
       const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`;
       window.history.replaceState({}, '', nextUrl);
     }
+
+    if (params.get('preview') === 'oferta') {
+      setFormData({
+        ...PRESET_SCENARIOS.preset_a_eligible.data,
+        memberName: 'Mariana Silva',
+        email: 'mariana.exemplo@emagreslim.com.br',
+        whatsapp: '(11) 99999-0000',
+        sex: 'feminino',
+        age: 34,
+        weightKg: 78,
+        heightCm: 165,
+        targetWeightKg: 66,
+        waterIntakeLiters: 1.5,
+        exerciseMinutesPerWeek: 90,
+        freePrimaryBarrier: 'fome_noturna_tarde'
+      });
+      setIsAdminRoute(false);
+      setIsClientRoute(false);
+      setIsBlogRoute(false);
+      setActiveTab('lead_journey');
+      setJourneyStep('free_result');
+    }
   }, []);
 
-  // Verifica retorno do Mercado Pago na URL (?mp_status=... ou ?mp_upsell_status=...)
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const mpUpsellStatus = params.get('mp_upsell_status');
-    const mpStatus = params.get('mp_status') || params.get('status');
-    const returnedOrderId = params.get('order_id') || params.get('external_reference');
-    const returnedAssessmentId = params.get('assessment_id') || '';
-    const paymentId = params.get('payment_id') || params.get('collection_id') || '';
-
-    if (!returnedOrderId) return;
-
-    const cleanUrl = window.location.pathname;
-    window.history.replaceState({}, '', cleanUrl);
-
-    // Retorno do Upsell Pós-Compra (CháFit 21D)
-    if (mpUpsellStatus) {
+  const handleResumePaidOrder = useCallback(
+    (order: PendingPaidOrderPayload, toastMsg?: string) => {
+      let localStep = 1;
+      let localForm: Partial<AssessmentInput> | null = null;
       try {
-        const rawEval = localStorage.getItem(PENDING_EVALUATION_KEY);
-        if (rawEval) {
-          const parsedEval = JSON.parse(rawEval) as AssessmentRecord;
-          setOwnEvaluation(parsedEval);
-          setFormData(parsedEval.input);
-          setOrderId(parsedEval.orderId);
-          setJourneyStep('paid_deliverables');
+        if (localStorage.getItem(ACTIVE_ORDER_ID_KEY) === order.orderId) {
+          const savedStep = Number(localStorage.getItem(ACTIVE_PAID_STEP_KEY) || '1');
+          if (Number.isFinite(savedStep) && savedStep > 1) localStep = savedStep;
+          const rawLocalForm = localStorage.getItem(ACTIVE_PAID_FORM_KEY);
+          if (rawLocalForm) localForm = JSON.parse(rawLocalForm) as Partial<AssessmentInput>;
         }
       } catch {
-        // Ignora caso localStorage esteja vazio
+        // Ignora
       }
 
-      if (mpUpsellStatus === 'failure' || mpUpsellStatus === 'rejected') {
-        showToast('Pagamento do CháFit 21D não concluído. Seu plano alimentar continua normalmente liberado.', 'error');
-        return;
+      const mergedForm: AssessmentInput = {
+        ...BLANK_ASSESSMENT_INPUT,
+        ...(localForm || {}),
+        ...(order.formData || {}),
+        memberName:
+          order.formData?.memberName || localForm?.memberName || order.memberName || '',
+        email: order.formData?.email || localForm?.email || order.email || '',
+        whatsapp: order.formData?.whatsapp || localForm?.whatsapp || '',
+        emailConfirmed: true
+      };
+
+      const targetStep = Math.max(1, order.currentPaidStep || 1, localStep);
+      const tokenToKeep = order.resumeToken || '';
+
+      setFormData(mergedForm);
+      setOrderId(order.orderId);
+      setResumeToken(tokenToKeep);
+      setPendingPaymentOrderId('');
+      setIncludeChaFit21D(Boolean(order.includeChaFit21D));
+      setPaidTotalBrl(
+        typeof order.totalAmountBrl === 'number'
+          ? order.totalAmountBrl
+          : order.includeChaFit21D
+            ? 95.8
+            : 67.9
+      );
+      setIsEmailVerified(true);
+      setOwnEvaluation(null);
+      setPaidBlock(targetStep);
+      setActiveTab('lead_journey');
+      setIsAdminRoute(false);
+      setIsClientRoute(false);
+      setIsBlogRoute(false);
+      setJourneyStep('paid_6_blocks');
+
+      persistActivePaidSession(order.orderId, tokenToKeep, targetStep, mergedForm);
+
+      if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+        window.history.pushState({}, '', '/');
       }
 
-      setIsLoadingState(true);
-      fetch(
-        `/api/checkout/upsell-verify?orderId=${encodeURIComponent(
-          returnedOrderId
-        )}&assessmentId=${encodeURIComponent(returnedAssessmentId)}&paymentId=${encodeURIComponent(
-          paymentId
-        )}`
-      )
-        .then(async res => {
-          const data = await res.json();
-          if (res.ok && data.approved) {
-            setIncludeChaFit21D(true);
-            setPaidTotalBrl(95.8);
-            if (data.record) {
-              setOwnEvaluation(data.record);
-              setFormData(data.record.input);
-              setOrderId(data.record.orderId);
-            } else {
-              setOwnEvaluation(prev => (prev ? { ...prev, includeChaFit21D: true, totalAmountBrl: 95.8 } : prev));
-            }
-            setJourneyStep('paid_deliverables');
-            if (markPurchaseFiredOnce(`${returnedOrderId}:chafit`)) {
-              pushDataLayerEvent('upsell_chafit_purchased', {
-                event_id: `upsell_chafit_${returnedOrderId}`,
-                transaction_id: `${returnedOrderId}:CHAFIT`,
-                value: 27.9,
-                currency: 'BRL'
-              });
-            }
-            localStorage.removeItem(PENDING_EVALUATION_KEY);
-            showToast('CháFit 21D liberado! Seu download em PDF já está disponível abaixo.');
-          } else if (mpUpsellStatus === 'pending') {
-            showToast('Pagamento do CháFit 21D pendente no Mercado Pago. Assim que compensar, o PDF será liberado.', 'error');
-          } else {
-            showToast('Aguardando confirmação do pagamento do CháFit 21D.', 'error');
-          }
-        })
-        .catch(() => {
-          showToast('Erro ao validar retorno do pagamento complementar.', 'error');
-        })
-        .finally(() => {
-          setIsLoadingState(false);
-        });
-      return;
-    }
+      showToast(
+        toastMsg ||
+          (targetStep > 1
+            ? `Pedido ${order.orderId} encontrado! Retomando exatamente da etapa ${targetStep}.`
+            : `Pagamento confirmado (${order.orderId})! Continue agora o seu questionário pago.`)
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [showToast]
+  );
 
-    if (mpStatus === 'failure' || mpStatus === 'rejected') {
-      showToast('Pagamento não concluído no Mercado Pago. Você pode tentar novamente.', 'error');
-      return;
-    }
+  const handleSavePaidProgress = useCallback(
+    (
+      stepNumber: number,
+      totalSteps: number,
+      stepLabel: string,
+      latestForm: AssessmentInput
+    ) => {
+      if (!orderId) return;
+      persistActivePaidSession(orderId, resumeToken, stepNumber, latestForm);
+      void fetch(`/api/orders/${encodeURIComponent(orderId)}/progress`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          resumeToken: resumeToken || undefined,
+          email: latestForm.email || undefined,
+          stepNumber,
+          totalSteps,
+          stepLabel,
+          formData: latestForm
+        })
+      }).catch(() => {
+        // Silencioso: progresso já salvo localmente
+      });
+    },
+    [orderId, resumeToken]
+  );
 
-    const restoreSavedDraft = () => {
+  const verifyOrderAndRoute = useCallback(
+    async (
+      targetOrderId: string,
+      options?: {
+        paymentId?: string;
+        urlResumeToken?: string;
+        mpStatus?: string | null;
+        silentIfPending?: boolean;
+      }
+    ): Promise<'approved' | 'submitted' | 'pending' | 'error'> => {
+      const paymentId = options?.paymentId || '';
+      const urlResumeToken = options?.urlResumeToken || '';
+      const mpStatus = options?.mpStatus || null;
+      const silentIfPending = Boolean(options?.silentIfPending);
+
       try {
-        const raw = localStorage.getItem(PENDING_DRAFT_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as AssessmentInput;
-          setFormData(parsed);
-        }
-      } catch {
-        // Ignora caso localStorage esteja vazio
-      }
-    };
-
-    restoreSavedDraft();
-    setIsLoadingState(true);
-
-    fetch(
-      `/api/checkout/verify?orderId=${encodeURIComponent(returnedOrderId)}&paymentId=${encodeURIComponent(
-        paymentId
-      )}`
-    )
-      .then(async res => {
+        const res = await fetch(
+          `/api/checkout/verify?orderId=${encodeURIComponent(targetOrderId)}&paymentId=${encodeURIComponent(
+            paymentId
+          )}`
+        );
         const data = await res.json();
+
+        if (res.ok && data.approved && data.alreadySubmitted && data.record) {
+          clearActivePaidSession();
+          setPendingPaymentOrderId('');
+          setOwnEvaluation(data.record);
+          setFormData(data.record.input);
+          setOrderId(data.record.orderId);
+          setIncludeChaFit21D(Boolean(data.record.includeChaFit21D));
+          setJourneyStep('paid_deliverables');
+          if (!silentIfPending) {
+            showToast('Sua avaliação paga já foi concluída e seu plano alimentar está pronto!');
+          }
+          return 'submitted';
+        }
+
         if (res.ok && data.approved) {
           const restoredForm = (data.formData || null) as AssessmentInput | null;
-          if (restoredForm) {
-            setFormData({ ...restoredForm, emailConfirmed: Boolean(data.emailConfirmed || restoredForm.emailConfirmed) });
-          }
           const withChaFit = Boolean(data.includeChaFit21D);
-          const totalVal = typeof data.totalAmountBrl === 'number' ? data.totalAmountBrl : withChaFit ? 95.8 : 67.9;
+          const totalVal =
+            typeof data.totalAmountBrl === 'number'
+              ? data.totalAmountBrl
+              : withChaFit
+                ? 95.8
+                : 67.9;
           const isReassessmentOrder = restoredForm?.journeyType === 'reassessment';
-          const alreadyConfirmedEmail = Boolean(data.emailConfirmed || isReassessmentOrder);
-          setOrderId(data.orderId);
-          setIncludeChaFit21D(withChaFit);
-          setPaidTotalBrl(totalVal);
-          setIsEmailVerified(alreadyConfirmedEmail);
-          setPaidBlock(1);
-          setJourneyStep(alreadyConfirmedEmail ? 'paid_6_blocks' : 'checkout_auth');
+
           if (markPurchaseFiredOnce(data.orderId)) {
             pushDataLayerEvent('purchase', {
               event_id: `purchase_${data.orderId}`,
@@ -398,32 +485,225 @@ export default function App() {
             });
           }
           localStorage.removeItem(PENDING_DRAFT_KEY);
-          showToast(
+
+          const targetStep =
+            typeof data.currentPaidStep === 'number' && data.currentPaidStep >= 1
+              ? data.currentPaidStep
+              : 1;
+
+          handleResumePaidOrder(
+            {
+              orderId: data.orderId,
+              email: data.email || restoredForm?.email || '',
+              memberName: data.memberName || restoredForm?.memberName || '',
+              includeChaFit21D: withChaFit,
+              totalAmountBrl: totalVal,
+              resumeToken: data.resumeToken || urlResumeToken || '',
+              currentPaidStep: targetStep,
+              paidStepLabel: data.paidStepLabel,
+              formData: restoredForm
+            },
             isReassessmentOrder
               ? `Pagamento confirmado! Pedido ${data.orderId}. Responda agora o questionário de reavaliação.`
-              : alreadyConfirmedEmail
-                ? `Pagamento confirmado! Pedido ${data.orderId}. Continue agora sua avaliação completa.`
+              : targetStep > 1
+                ? `Pagamento confirmado (${data.orderId})! Retomando da etapa ${targetStep}.`
                 : withChaFit
-                  ? `Pagamento confirmado! Pedido ${data.orderId} (Plano + CháFit 21D).`
-                  : `Pagamento confirmado no Mercado Pago! Pedido ${data.orderId}.`
+                  ? `Pagamento confirmado! Pedido ${data.orderId} (Plano + CháFit 21D). Vamos finalizar seu questionário.`
+                  : `Pagamento confirmado! Pedido ${data.orderId}. Vamos finalizar seu questionário pago.`
           );
-        } else if (mpStatus === 'pending') {
-          setOrderId(returnedOrderId);
+          return 'approved';
+        }
+
+        if (!silentIfPending) {
+          setOrderId(targetOrderId);
+          setPendingPaymentOrderId(targetOrderId);
+          persistActivePaidSession(targetOrderId, urlResumeToken);
+          setJourneyStep('payment_pending_sync');
+          if (mpStatus === 'pending') {
+            showToast(
+              'Pagamento em confirmação no Mercado Pago (PIX/Boleto). Assim que compensar, liberaremos automaticamente seu questionário pago.',
+              'error'
+            );
+          }
+        }
+        return 'pending';
+      } catch {
+        if (!silentIfPending) {
+          showToast('Erro ao validar retorno do pagamento.', 'error');
+        }
+        return 'error';
+      }
+    },
+    [handleResumePaidOrder, showToast]
+  );
+
+  // Verifica retorno do Mercado Pago ou link direto de retomada (?order_id=...&resume_token=...)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const mpUpsellStatus = params.get('mp_upsell_status');
+    const mpStatus = params.get('mp_status') || params.get('status');
+    const returnedOrderId = params.get('order_id') || params.get('external_reference');
+    const urlResumeToken = params.get('resume_token') || '';
+    const returnedAssessmentId = params.get('assessment_id') || '';
+    const paymentId = params.get('payment_id') || params.get('collection_id') || '';
+
+    if (returnedOrderId) {
+      const cleanUrl = window.location.pathname;
+      window.history.replaceState({}, '', cleanUrl);
+
+      // Retorno do Upsell Pós-Compra (CháFit 21D)
+      if (mpUpsellStatus) {
+        try {
+          const rawEval = localStorage.getItem(PENDING_EVALUATION_KEY);
+          if (rawEval) {
+            const parsedEval = JSON.parse(rawEval) as AssessmentRecord;
+            setOwnEvaluation(parsedEval);
+            setFormData(parsedEval.input);
+            setOrderId(parsedEval.orderId);
+            setJourneyStep('paid_deliverables');
+          }
+        } catch {
+          // Ignora caso localStorage esteja vazio
+        }
+
+        if (mpUpsellStatus === 'failure' || mpUpsellStatus === 'rejected') {
           showToast(
-            'Pagamento pendente no Mercado Pago (PIX/Boleto). Assim que compensar, sua avaliação será liberada.',
+            'Pagamento do CháFit 21D não concluído. Seu plano alimentar continua normalmente liberado.',
             'error'
           );
-        } else {
-          showToast('Ainda aguardando confirmação do pagamento pelo Mercado Pago.', 'error');
+          return;
         }
-      })
-      .catch(() => {
-        showToast('Erro ao validar retorno do pagamento.', 'error');
-      })
-      .finally(() => {
+
+        setIsLoadingState(true);
+        fetch(
+          `/api/checkout/upsell-verify?orderId=${encodeURIComponent(
+            returnedOrderId
+          )}&assessmentId=${encodeURIComponent(returnedAssessmentId)}&paymentId=${encodeURIComponent(
+            paymentId
+          )}`
+        )
+          .then(async res => {
+            const data = await res.json();
+            if (res.ok && data.approved) {
+              setIncludeChaFit21D(true);
+              setPaidTotalBrl(95.8);
+              if (data.record) {
+                setOwnEvaluation(data.record);
+                setFormData(data.record.input);
+                setOrderId(data.record.orderId);
+              } else {
+                setOwnEvaluation(prev =>
+                  prev ? { ...prev, includeChaFit21D: true, totalAmountBrl: 95.8 } : prev
+                );
+              }
+              setJourneyStep('paid_deliverables');
+              if (markPurchaseFiredOnce(`${returnedOrderId}:chafit`)) {
+                pushDataLayerEvent('upsell_chafit_purchased', {
+                  event_id: `upsell_chafit_${returnedOrderId}`,
+                  transaction_id: `${returnedOrderId}:CHAFIT`,
+                  value: 27.9,
+                  currency: 'BRL'
+                });
+              }
+              localStorage.removeItem(PENDING_EVALUATION_KEY);
+              showToast('CháFit 21D liberado! Seu download em PDF já está disponível abaixo.');
+            } else if (mpUpsellStatus === 'pending') {
+              showToast(
+                'Pagamento do CháFit 21D pendente no Mercado Pago. Assim que compensar, o PDF será liberado.',
+                'error'
+              );
+            } else {
+              showToast('Aguardando confirmação do pagamento do CháFit 21D.', 'error');
+            }
+          })
+          .catch(() => {
+            showToast('Erro ao validar retorno do pagamento complementar.', 'error');
+          })
+          .finally(() => {
+            setIsLoadingState(false);
+          });
+        return;
+      }
+
+      if (mpStatus === 'failure' || mpStatus === 'rejected') {
+        showToast('Pagamento não concluído no Mercado Pago. Você pode tentar novamente.', 'error');
+        return;
+      }
+
+      try {
+        const raw = localStorage.getItem(PENDING_DRAFT_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as AssessmentInput;
+          setFormData(parsed);
+        }
+      } catch {
+        // Ignora caso localStorage esteja vazio
+      }
+
+      persistActivePaidSession(returnedOrderId, urlResumeToken);
+      setIsLoadingState(true);
+      void verifyOrderAndRoute(returnedOrderId, {
+        paymentId,
+        urlResumeToken,
+        mpStatus,
+        silentIfPending: false
+      }).finally(() => {
         setIsLoadingState(false);
       });
-  }, [showToast]);
+      return;
+    }
+
+    // Retomada automática silenciosa ao reabrir o site (se havia pedido pago não finalizado neste navegador)
+    const pathname = window.location.pathname;
+    if (
+      params.get('preview') === 'oferta' ||
+      pathname.startsWith('/admin') ||
+      pathname.startsWith('/cliente') ||
+      pathname.startsWith('/blog')
+    ) {
+      return;
+    }
+
+    try {
+      const savedOrderId = localStorage.getItem(ACTIVE_ORDER_ID_KEY) || '';
+      const savedToken = localStorage.getItem(ACTIVE_RESUME_TOKEN_KEY) || '';
+      if (savedOrderId) {
+        void verifyOrderAndRoute(savedOrderId, {
+          urlResumeToken: savedToken,
+          silentIfPending: true
+        });
+      }
+    } catch {
+      // Ignora
+    }
+  }, [showToast, verifyOrderAndRoute]);
+
+  // Polling automático a cada 4 segundos enquanto aguarda compensação do PIX/cartão
+  useEffect(() => {
+    if (journeyStep !== 'payment_pending_sync' || !pendingPaymentOrderId) return;
+    const timer = setInterval(() => {
+      void verifyOrderAndRoute(pendingPaymentOrderId, { silentIfPending: true });
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [journeyStep, pendingPaymentOrderId, verifyOrderAndRoute]);
+
+  const handleManualVerifyPendingOrder = useCallback(async () => {
+    const targetId = pendingPaymentOrderId || orderId;
+    if (!targetId) return;
+    setIsCheckingPendingPayment(true);
+    try {
+      const status = await verifyOrderAndRoute(targetId, { silentIfPending: false });
+      if (status === 'pending') {
+        showToast(
+          'Ainda aguardando a confirmação do banco/Mercado Pago. Assim que compensar, liberará automaticamente.',
+          'error'
+        );
+      }
+    } finally {
+      setIsCheckingPendingPayment(false);
+    }
+  }, [pendingPaymentOrderId, orderId, verifyOrderAndRoute, showToast]);
 
   // Suporta botão Voltar/Avançar do navegador entre /, /blog, /cliente e /admin
   useEffect(() => {
@@ -475,6 +755,11 @@ export default function App() {
       payoutRequests.filter(p => p.status === 'requested').length +
       refundRequests.filter(r => r.status === 'requested').length,
     [payoutRequests, refundRequests]
+  );
+
+  const pendingPaidLeads = useMemo(
+    () => leads.filter(l => l.paidQuestionnaireStatus === 'pending_questionnaire'),
+    [leads]
   );
 
   const handleTrackGtm = async (eventName: string, meta: Record<string, unknown> = {}) => {
@@ -572,9 +857,18 @@ export default function App() {
   };
 
   const handleConfirmReturningProfile = async (confirmedProfile: AssessmentInput) => {
+    setFormData(confirmedProfile);
+    // Se é apenas lead gratuito abrindo a avaliação anterior para baixar PDF e ver a oferta,
+    // vai direto para a página de resultado/vendas sem sobrescrever a data original da avaliação.
+    if (confirmedProfile.journeyType !== 'reassessment') {
+      setJourneyStep('free_result');
+      showToast('Sua avaliação gratuita anterior foi carregada! Baixe o PDF e confira seu plano completo.');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
     setIsSubmitting(true);
     try {
-      setFormData(confirmedProfile);
       await fetch('/api/free-mapping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -645,6 +939,9 @@ export default function App() {
       }
 
       if (data.mode === 'mercadopago' && data.checkoutUrl) {
+        if (data.orderId) {
+          persistActivePaidSession(data.orderId, undefined, 1, formData);
+        }
         window.location.href = data.checkoutUrl;
         return;
       }
@@ -653,13 +950,16 @@ export default function App() {
       const confirmedTotal =
         typeof data.totalAmountBrl === 'number' ? data.totalAmountBrl : expectedTotal;
       const isReassessmentFlow = formData.journeyType === 'reassessment';
+      const nextForm: AssessmentInput = { ...formData, emailConfirmed: true };
       setOrderId(data.orderId);
+      setResumeToken(data.resumeToken || '');
       setIncludeChaFit21D(confirmedChaFit);
       setPaidTotalBrl(confirmedTotal);
-      setIsEmailVerified(isReassessmentFlow);
-      setFormData(prev => ({ ...prev, emailConfirmed: isReassessmentFlow }));
+      setIsEmailVerified(true);
+      setFormData(nextForm);
       setPaidBlock(1);
-      setJourneyStep(isReassessmentFlow ? 'paid_6_blocks' : 'checkout_auth');
+      setJourneyStep('paid_6_blocks');
+      persistActivePaidSession(data.orderId, data.resumeToken || '', 1, nextForm);
       if (markPurchaseFiredOnce(data.orderId)) {
         pushDataLayerEvent('purchase', {
           event_id: `purchase_${data.orderId}`,
@@ -673,8 +973,8 @@ export default function App() {
         isReassessmentFlow
           ? `Pagamento da reavaliação confirmado (${data.orderId}). Responda o questionário de evolução.`
           : confirmedChaFit
-            ? `Pedido ${data.orderId} aprovado (Plano + CháFit 21D). Confirme seu e-mail para continuar.`
-            : `Pedido ${data.orderId} aprovado. Confirme seu e-mail para continuar.`
+            ? `Pedido ${data.orderId} aprovado (Plano + CháFit 21D). Vamos finalizar seu questionário pago.`
+            : `Pedido ${data.orderId} aprovado! Confirme seus dados e finalize seu questionário pago.`
       );
       if (adminToken) fetchAdminState(adminToken);
     } catch {
@@ -811,6 +1111,9 @@ export default function App() {
         showToast(data.error || 'Erro na validação clínica da avaliação.', 'error');
         return;
       }
+      clearActivePaidSession();
+      setResumeToken('');
+      setPendingPaymentOrderId('');
       setOwnEvaluation(data.record);
       setJourneyStep('paid_deliverables');
       pushDataLayerEvent('paid_assessment_submitted', {});
@@ -1120,6 +1423,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         leadsCount={leads.length}
+        pendingPaidQuestionnairesCount={pendingPaidLeads.length}
         pendingReviewsCount={pendingReviewsCount}
         pendingPayoutsAndRefundsCount={pendingPayoutsAndRefundsCount}
         emailCount={emailOutbox.length}
@@ -1161,7 +1465,9 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-5 right-5 z-50 flex items-center gap-3 px-4 py-3 rounded-xl shadow-lg border max-w-md text-xs font-medium ${
+          className={`fixed right-5 z-50 flex items-center gap-3 px-4 py-3 rounded-xl shadow-lg border max-w-md text-xs font-medium ${
+            !isAdminRoute && !isAdminAuthenticated ? 'bottom-20' : 'bottom-5'
+          } ${
             toast.type === 'error'
               ? 'bg-rose-900 text-white border-rose-800'
               : 'bg-[#03422A] text-white border-emerald-800'
@@ -1239,18 +1545,22 @@ export default function App() {
               navigateTo('/');
             }}
             onResumePendingOrder={draft => {
-              if (draft.formData) {
-                setFormData({ ...draft.formData, emailConfirmed: true });
-              }
-              setOrderId(draft.orderId);
-              setIncludeChaFit21D(draft.includeChaFit21D);
-              setPaidTotalBrl(draft.totalAmountBrl);
-              setIsEmailVerified(true);
-              setOwnEvaluation(null);
-              setPaidBlock(1);
-              setJourneyStep('paid_6_blocks');
-              navigateTo('/');
-              showToast(`Retomando avaliação do pedido ${draft.orderId}.`);
+              handleResumePaidOrder(
+                {
+                  orderId: draft.orderId,
+                  email: draft.formData?.email || '',
+                  memberName: draft.formData?.memberName || '',
+                  includeChaFit21D: draft.includeChaFit21D,
+                  totalAmountBrl: draft.totalAmountBrl,
+                  resumeToken: draft.resumeToken,
+                  currentPaidStep: draft.currentPaidStep || 1,
+                  paidStepLabel: draft.paidStepLabel,
+                  formData: draft.formData
+                },
+                draft.currentPaidStep && draft.currentPaidStep > 1
+                  ? `Retomando pedido ${draft.orderId} na etapa ${draft.currentPaidStep}.`
+                  : `Retomando avaliação do pedido ${draft.orderId}.`
+              );
             }}
             onDownloadChaFitEbook={handleDownloadChaFitEbook}
             onPurchaseChaFitUpsell={handlePurchaseChaFitUpsell}
@@ -1286,6 +1596,132 @@ export default function App() {
           </div>
         ) : (
           <>
+            {isAdminAuthenticated && pendingPaidLeads.length > 0 && (
+              <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4">
+                <div className="rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-3.5 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-xs sm:text-sm font-bold text-amber-950">
+                        Alerta de Pagamento: {pendingPaidLeads.length}{' '}
+                        {pendingPaidLeads.length === 1
+                          ? 'cliente já pagou e ainda não finalizou o questionário completo!'
+                          : 'clientes já pagaram e ainda não finalizaram o questionário completo!'}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {pendingPaidLeads.slice(0, 3).map(lead => {
+                          const paidMs = lead.paidAt ? Date.parse(lead.paidAt) : NaN;
+                          const elapsedMin = Number.isFinite(paidMs)
+                            ? Math.max(0, Math.floor((nowTick - paidMs) / 60_000))
+                            : 30;
+                          const remainingMin = Math.max(0, 30 - elapsedMin);
+                          const digits = (lead.whatsapp || '').replace(/\D/g, '');
+                          const fullWa =
+                            digits.length >= 10
+                              ? digits.startsWith('55')
+                                ? digits
+                                : `55${digits}`
+                              : null;
+                          const firstName = lead.memberName.trim().split(/\s+/)[0] || '';
+                          const greeting = firstName ? `Olá ${firstName},` : 'Olá,';
+                          const waText = `${greeting} seu pagamento foi confirmado mas ainda não recebemos suas respostas para enviar seu plano individualizado. Clique no link abaixo, preencha as perguntas e receba seu Plano alimentar:\n\n${lead.resumePaidUrl || `${window.location.origin}/cliente`}\n\nEmagreSLIM, você Slim.`;
+                          return (
+                            <span
+                              key={lead.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-[11px] text-amber-950 font-medium"
+                            >
+                              <strong className="font-semibold">{lead.memberName}</strong>
+                              <span className="text-amber-700">
+                                · Etapa {lead.lastPaidStep || 1}/{lead.paidTotalSteps || 18}
+                              </span>
+                              {remainingMin > 0 ? (
+                                <span className="ml-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-semibold">
+                                  Trava 30m: falta {remainingMin} min
+                                </span>
+                              ) : lead.paidReminderSentAt ? (
+                                <span className="ml-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-semibold">
+                                  Lembrete enviado
+                                </span>
+                              ) : fullWa ? (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    if (adminToken && lead.orderId) {
+                                      try {
+                                        const res = await fetch(
+                                          '/api/admin/leads/mark-whatsapp-sent',
+                                          {
+                                            method: 'POST',
+                                            headers: {
+                                              'Content-Type': 'application/json',
+                                              Authorization: `Bearer ${adminToken}`
+                                            },
+                                            body: JSON.stringify({
+                                              action: 'paid_reminder',
+                                              orderId: lead.orderId
+                                            })
+                                          }
+                                        );
+                                        const data = (await res.json().catch(() => ({}))) as {
+                                          error?: string;
+                                        };
+                                        if (!res.ok) {
+                                          showToast(
+                                            data.error || 'Trava de segurança ativada.',
+                                            'error'
+                                          );
+                                          void fetchAdminState(adminToken);
+                                          return;
+                                        }
+                                        void fetchAdminState(adminToken);
+                                      } catch {
+                                        showToast(
+                                          'Erro ao validar trava no servidor.',
+                                          'error'
+                                        );
+                                        return;
+                                      }
+                                    }
+                                    const a = document.createElement('a');
+                                    a.href = `https://wa.me/${fullWa}?text=${encodeURIComponent(waText)}`;
+                                    a.target = '_blank';
+                                    a.rel = 'noopener noreferrer';
+                                    document.body.appendChild(a);
+                                    a.click();
+                                    document.body.removeChild(a);
+                                  }}
+                                  className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>WhatsApp (+30m)</span>
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                </button>
+                              ) : null}
+                            </span>
+                          );
+                        })}
+                        {pendingPaidLeads.length > 3 && (
+                          <span className="text-[11px] font-semibold text-amber-800 self-center">
+                            +{pendingPaidLeads.length - 3} outro(s)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCrmInitialFilter('pending_paid_questionnaire');
+                      setActiveTab('leads_crm');
+                    }}
+                    className="shrink-0 px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    Ver todos no CRM ({pendingPaidLeads.length})
+                  </button>
+                </div>
+              </div>
+            )}
+
             {(!isAdminAuthenticated || activeTab === 'lead_journey') && (
               <MemberJourneyView
                 journeyStep={journeyStep}
@@ -1301,6 +1737,11 @@ export default function App() {
                 isEmailVerified={isEmailVerified}
                 setIsEmailVerified={setIsEmailVerified}
                 orderId={orderId}
+                pendingPaymentOrderId={pendingPaymentOrderId}
+                isCheckingPendingPayment={isCheckingPendingPayment}
+                onManualVerifyPendingOrder={handleManualVerifyPendingOrder}
+                onResumePaidOrder={order => handleResumePaidOrder(order)}
+                onSavePaidProgress={handleSavePaidProgress}
                 includeChaFit21D={includeChaFit21D}
                 paidTotalBrl={paidTotalBrl}
                 currentEvaluation={currentEvaluation}
@@ -1329,6 +1770,8 @@ export default function App() {
                   setPaidBlock(1);
                   setOwnEvaluation(null);
                   setOrderId('');
+                  setResumeToken('');
+                  setPendingPaymentOrderId('');
                   setIsEmailVerified(false);
                   setIncludeChaFit21D(false);
                   setPaidTotalBrl(67.9);
@@ -1343,12 +1786,16 @@ export default function App() {
                 leads={leads}
                 assessments={assessments}
                 adminToken={adminToken || undefined}
+                initialFilter={crmInitialFilter}
                 onOpenAssessment={assessmentId => {
                   setSelectedReviewId(assessmentId);
                   setActiveTab('nutritionist_panel');
                 }}
                 onCreateManualClient={handleCreateManualClient}
                 onGrantLeadAccess={handleGrantLeadAccess}
+                onRefreshAdminState={() => {
+                  if (adminToken) void fetchAdminState(adminToken);
+                }}
               />
             )}
 
@@ -1443,6 +1890,29 @@ export default function App() {
           </div>
         </div>
       </footer>
+      {/* Botão flutuante de atendimento WhatsApp EmagreSLIM (público) */}
+      {!isAdminRoute && !isAdminAuthenticated && (
+        <a
+          href={`https://wa.me/5517997039362?text=${encodeURIComponent(
+            'Olá! Estou no site do EmagreSLIM e gostaria de tirar uma dúvida.'
+          )}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Falar com o EmagreSLIM no WhatsApp (17) 99703-9362"
+          title="Fale com o EmagreSLIM no WhatsApp: (17) 99703-9362"
+          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-white font-semibold text-xs sm:text-sm px-4 py-3 shadow-lg hover:shadow-xl transition-all"
+        >
+          <svg
+            viewBox="0 0 32 32"
+            fill="currentColor"
+            className="w-5 h-5 shrink-0"
+            aria-hidden="true"
+          >
+            <path d="M16.003 3.2C8.943 3.2 3.2 8.943 3.2 16.003c0 2.256.59 4.458 1.71 6.397L3.1 29l6.774-1.777a12.74 12.74 0 0 0 6.13 1.563h.005c7.058 0 12.801-5.743 12.801-12.798 0-3.418-1.331-6.632-3.749-9.051A12.725 12.725 0 0 0 16.003 3.2Zm7.523 18.17c-.317.893-1.843 1.711-2.558 1.815-.655.098-1.482.139-2.393-.151-.551-.176-1.26-.41-2.167-.802-3.813-1.646-6.302-5.485-6.492-5.738-.19-.253-1.55-2.063-1.55-3.935 0-1.872.98-2.792 1.328-3.173.349-.38.76-.476 1.014-.476.253 0 .506.003.728.013.234.011.548-.089.857.655.317.762 1.077 2.633 1.172 2.823.095.19.158.412.032.665-.127.253-.19.412-.38.634-.19.222-.4.496-.57.665-.19.19-.388.396-.167.776.222.38.986 1.627 2.118 2.636 1.456 1.298 2.683 1.701 3.063 1.891.38.19.602.158.824-.095.222-.253.95-1.109 1.204-1.489.253-.38.506-.317.855-.19.349.127 2.218 1.046 2.598 1.236.38.19.634.285.728.444.095.158.095.92-.222 1.813Z" />
+          </svg>
+          <span className="hidden sm:inline">Fale no WhatsApp</span>
+        </a>
+      )}
     </div>
   );
 }
