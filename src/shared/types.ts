@@ -131,9 +131,12 @@ export type ReassessmentTrainingChange =
   | 'diminuiu_ou_parou'
   | 'mudou_horario_treino';
 
+export type ReassessmentTargetStatus = 'sim' | 'parcial' | 'nao';
+
 export interface ReassessmentFeedback {
   previousWeightKg?: number;
   adherenceScore: 1 | 2 | 3 | 4 | 5;
+  weeklyAdherence0to10?: number;
   satisfactionScore: 1 | 2 | 3 | 4 | 5;
   difficultyScore: 1 | 2 | 3 | 4 | 5;
   easiestMeal: string;
@@ -142,6 +145,13 @@ export interface ReassessmentFeedback {
   hardestMealReasons: string[];
   trainingChange: ReassessmentTrainingChange;
   routineNotes?: string;
+  // Auditoria de frutas, verduras/legumes e água (base do alto volume + micronutrientes)
+  fruitsTargetMet?: ReassessmentTargetStatus;
+  fruitsBarrierReasons?: string[];
+  veggiesTargetMet?: ReassessmentTargetStatus;
+  veggiesBarrierReasons?: string[];
+  waterTargetMet?: ReassessmentTargetStatus;
+  waterBarrierReasons?: string[];
   // Segunda consulta completa ligada ao PAN & sinais fisiológicos
   panBarrierProgress?: 'melhorou_muito' | 'melhorou_pouco' | 'igual' | 'nova_barreira';
   weekendAdherence?: 'seguiu_bem' | 'saiu_1_2_refeicoes' | 'perdeu_ritmo_fds';
@@ -276,6 +286,7 @@ export interface AssessmentRecord {
   totalAmountBrl?: number;
   unusualDataFlags?: string[];
   editedByAdminAt?: string;
+  dietWhatsappSentAt?: string;
 }
 
 export type EmailTemplateKey =
@@ -307,6 +318,7 @@ export interface GtmAuditEvent {
 }
 
 export type LeadStage =
+  | 'quiz_em_andamento'
   | 'lead_gratuito'
   | 'checkout_iniciado'
   | 'cliente_pago'
@@ -326,6 +338,19 @@ export interface LeadRecord {
   stage: LeadStage;
   orderId?: string;
   totalAmountBrl?: number;
+  lastFreeStep?: number;
+  lastFreeStepLabel?: string;
+  lastPaidStep?: number;
+  lastPaidStepLabel?: string;
+  paidTotalSteps?: number;
+  paidQuestionnaireStatus?: 'pending_questionnaire' | 'completed';
+  resumePaidUrl?: string;
+  paidAt?: string;
+  paidReminderSentAt?: string;
+  paidReminderChannel?: 'email' | 'whatsapp' | 'auto_email';
+  dietWhatsappSentAt?: string;
+  assessmentId?: string;
+  assessmentStatus?: AssessmentStatus;
   createdAt: string;
   updatedAt: string;
 }
@@ -345,7 +370,7 @@ export interface BlogPost {
   newsletterSentAt?: string;
 }
 
-export type MarketingAudience = 'all' | 'leads_only' | 'paid_only';
+export type MarketingAudience = 'all' | 'leads_only' | 'quiz_incomplete' | 'paid_only';
 
 export interface MarketingCampaignRecord {
   id: string;
