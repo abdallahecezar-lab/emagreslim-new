@@ -129,7 +129,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   : 'border-transparent text-stone-500 hover:text-stone-900'
               }`}
             >
-              E-mails e GTM ({emailCount})
+              E-mail Mkt e GTM ({emailCount})
             </button>
 
             <button

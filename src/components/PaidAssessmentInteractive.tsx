@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { evaluateDataSanityLock } from '../shared/clinicalEngine';
 import type { AssessmentInput } from '../shared/types';
+import { PaidReassessmentWizard } from './PaidReassessmentWizard';
 
 interface PaidAssessmentInteractiveProps {
   step: number;
@@ -102,6 +103,21 @@ export const PaidAssessmentInteractive: React.FC<PaidAssessmentInteractiveProps>
       return { ...prev, mealLocations: updated.length === 0 ? ['casa'] : updated };
     });
   };
+
+  if (formData.journeyType === 'reassessment') {
+    return (
+      <PaidReassessmentWizard
+        step={step}
+        setStep={setStep}
+        formData={formData}
+        setFormData={setFormData}
+        orderId={orderId}
+        onBackToCheckout={onBackToCheckout}
+        onSubmitFullAssessment={onSubmitFullAssessment}
+        isSubmitting={isSubmitting}
+      />
+    );
+  }
 
   return (
     <section className="max-w-2xl mx-auto space-y-5">

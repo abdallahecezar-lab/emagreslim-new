@@ -74,9 +74,22 @@ function normalizeWhatsappDigits(phone: string): string | null {
   return digits.startsWith('55') ? digits : `55${digits}`;
 }
 
-function buildLeadFollowupMessage(memberName: string, paymentUrl: string): string {
-  const firstName = memberName.trim().split(/\s+/)[0] || 'tudo bem';
-  return `Olá ${firstName}, vi que fez a nossa avaliação grátis do EmagreSLIM e já sabe a estrutura da dieta para alcançar seu objetivo. Que tal dar o próximo passo rumo a uma vida mais saudável com o EmagreSLIM? Acesse agora a nossa plataforma e adquira um plano alimentar específico para você: ${paymentUrl}`;
+function buildLeadFollowupMessage(lead: LeadRecord, paymentUrl: string): string {
+  const firstName = lead.memberName.trim().split(/\s+/)[0] || 'tudo bem';
+  const input = buildLeadFreeInput(lead);
+  const analysis = computeFreeMappingAnalysis(input);
+  const summaryParts: string[] = [];
+  if (lead.weightKg > 0 && lead.targetWeightKg > 0) {
+    summaryParts.push(`Peso atual: ${lead.weightKg} kg -> Meta: ${lead.targetWeightKg} kg`);
+  }
+  summaryParts.push(`Dieta estimada: ~${analysis.estimatedDietKcal} kcal/dia`);
+  summaryParts.push(`Água ideal: ${(analysis.idealWaterMl / 1000).toFixed(1)} L/dia`);
+
+  return [
+    `Olá ${firstName}, vi que fez a nossa avaliação grátis do EmagreSLIM e já sabe a estrutura da dieta para alcançar seu objetivo.`,
+    `Resumo da sua avaliação gratuita: ${summaryParts.join(' | ')}.`,
+    `Que tal dar o próximo passo rumo a uma vida mais saudável com o EmagreSLIM? Acesse agora a nossa plataforma e adquira um plano alimentar específico para você: ${paymentUrl}`
+  ].join('\n\n');
 }
 
 function buildWhatsappUrlFromMessage(phone: string, message: string): string | null {
@@ -180,21 +193,19 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
       return next;
     });
     try {
-      // 1. Baixa automaticamente o PDF da avaliação gratuita para facilitar o anexo no WhatsApp
-      handleDownloadLeadFreePdf(lead);
-
-      // 2. Gera link de pagamento real vinculado ao cadastro do lead (continua direto para a avaliação pós-pagamento)
+      // Gera link de pagamento real vinculado ao cadastro do lead (sem baixar PDF automaticamente)
       let paymentUrl = `${window.location.origin}/`;
       let orderId = lead.orderId || '';
 
       if (adminToken) {
-        const res = await fetch(`/api/admin/leads/${encodeURIComponent(lead.id)}/payment-link`, {
+        const res = await fetch('/api/admin/lead-payment-link', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${adminToken}`
           },
           body: JSON.stringify({
+            leadId: lead.id,
             email: lead.email,
             memberName: lead.memberName,
             whatsapp: lead.whatsapp,
@@ -206,11 +217,21 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
             primaryBarrier: lead.primaryBarrier
           })
         });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data: { paymentUrl?: string; orderId?: string; error?: string } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = {
+            error: `Resposta inesperada do servidor (HTTP ${res.status}). Verifique se o servidor foi atualizado na Vercel.`
+          };
+        }
         if (!res.ok || !data.paymentUrl) {
           setWaErrorByLead(prev => ({
             ...prev,
-            [lead.id]: data.error || 'Não foi possível gerar o link de pagamento vinculado.'
+            [lead.id]:
+              data.error ||
+              `Não foi possível gerar o link de pagamento vinculado (HTTP ${res.status}).`
           }));
           return;
         }
@@ -218,7 +239,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         orderId = String(data.orderId || orderId);
       }
 
-      const message = buildLeadFollowupMessage(lead.memberName, paymentUrl);
+      const message = buildLeadFollowupMessage(lead, paymentUrl);
       const waUrl = buildWhatsappUrlFromMessage(lead.whatsapp, message);
 
       setWaReadyByLead(prev => ({
@@ -226,7 +247,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         [lead.id]: { orderId, paymentUrl, message, waUrl }
       }));
 
-      // Abre o WhatsApp em nova aba via âncora (evita window.open e mantém botão manual abaixo caso o navegador bloqueie)
+      // Abre o WhatsApp em nova aba via âncora (e mantém o botão verde "Abrir no WhatsApp" abaixo caso o navegador bloqueie pop-ups assíncronos)
       if (waUrl) {
         const anchor = document.createElement('a');
         anchor.href = waUrl;
@@ -236,10 +257,13 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
         anchor.click();
         document.body.removeChild(anchor);
       }
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : '';
       setWaErrorByLead(prev => ({
         ...prev,
-        [lead.id]: 'Erro de conexão ao gerar link de pagamento vinculado.'
+        [lead.id]: detail
+          ? `Erro de conexão ao gerar link vinculado: ${detail}`
+          : 'Erro de conexão ao gerar link de pagamento vinculado.'
       }));
     } finally {
       setWaBusyLeadId(null);
@@ -693,7 +717,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                 type="button"
                                 disabled={waBusyLeadId === lead.id}
                                 onClick={() => void handleTriggerWhatsappWithPaymentLink(lead)}
-                                title="Baixa a avaliação grátis, gera o link de pagamento vinculado a este cliente e abre o WhatsApp com a mensagem pronta"
+                                title="Gera o link de pagamento vinculado a este cliente e abre o WhatsApp com o resumo da avaliação e o link de compra"
                                 className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                               >
                                 <MessageCircle className="w-3.5 h-3.5" />
@@ -769,7 +793,7 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                               <div className="space-y-2 text-xs">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <p className="font-semibold text-[#03422A]">
-                                    Link vinculado pronto ({waReady.orderId}) · PDF da Avaliação Grátis baixado para anexar no WhatsApp
+                                    Link vinculado pronto ({waReady.orderId}) · Clique abaixo para abrir a conversa no WhatsApp
                                   </p>
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     {waReady.waUrl && (
@@ -777,13 +801,21 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                         href={waReady.waUrl}
                                         target="_blank"
                                         rel="noopener noreferrer"
-                                        className="px-3 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                        className="px-3.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] text-white font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                                       >
                                         <MessageCircle className="w-3.5 h-3.5" />
-                                        <span>Abrir no WhatsApp</span>
+                                        <span>Abrir WhatsApp de {lead.memberName.trim().split(/\s+/)[0]}</span>
                                         <ExternalLink className="w-3 h-3" />
                                       </a>
                                     )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDownloadLeadFreePdf(lead)}
+                                      className="px-2.5 py-1.5 rounded-lg border border-[#03422A] bg-white hover:bg-[#03422A]/5 text-[#03422A] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                      <span>Baixar PDF Grátis (anexar)</span>
+                                    </button>
                                     <button
                                       type="button"
                                       onClick={() => handleCopyEmail(`${lead.id}_msg`, waReady.message)}
@@ -820,11 +852,11 @@ export const LeadsCrmView: React.FC<LeadsCrmViewProps> = ({
                                     </button>
                                   </div>
                                 </div>
-                                <p className="p-2.5 rounded-lg bg-white border border-emerald-200 text-stone-700 leading-relaxed break-all">
+                                <p className="p-2.5 rounded-lg bg-white border border-emerald-200 text-stone-700 leading-relaxed whitespace-pre-line break-words">
                                   {waReady.message}
                                 </p>
                                 <p className="text-[11px] text-stone-500">
-                                  Dica: o PDF da avaliação gratuita já foi baixado no seu dispositivo — basta arrastar ou anexar na conversa do WhatsApp junto com a mensagem. Quando o cliente pagar pelo link acima, ele cairá automaticamente na continuação da avaliação completa.
+                                  Dica: se quiser também enviar o PDF da avaliação gratuita em anexo no WhatsApp, clique em "Baixar PDF Grátis (anexar)" acima. Assim que o cliente concluir o pagamento pelo link, ele entra automaticamente na continuação da avaliação completa.
                                 </p>
                               </div>
                             ) : null}

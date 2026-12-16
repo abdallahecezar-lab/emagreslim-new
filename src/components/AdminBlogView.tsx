@@ -5,16 +5,20 @@ import {
   Edit3,
   ExternalLink,
   Image as ImageIcon,
+  Mail,
   Plus,
+  Send,
   Trash2,
   Upload
 } from 'lucide-react';
-import type { BlogPost } from '../shared/types';
+import type { BlogPost, MarketingCampaignRecord } from '../shared/types';
 
 interface AdminBlogViewProps {
   posts: BlogPost[];
   adminToken: string;
+  activeSubscribersCount?: number;
   onPostsUpdated: (posts: BlogPost[]) => void;
+  onCampaignsUpdated?: (campaigns: MarketingCampaignRecord[]) => void;
   onOpenPublicBlog: (slug?: string) => void;
 }
 
@@ -65,7 +69,9 @@ async function compressImageToDataUrl(file: File): Promise<string> {
 export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
   posts,
   adminToken,
+  activeSubscribersCount = 0,
   onPostsUpdated,
+  onCampaignsUpdated,
   onOpenPublicBlog
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -76,8 +82,10 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
   const [coverImageUrl, setCoverImageUrl] = useState('');
   const [authorName, setAuthorName] = useState('Equipe Clínica EmagreSLIM');
   const [status, setStatus] = useState<'published' | 'draft'>('published');
+  const [sendToSubscribers, setSendToSubscribers] = useState(true);
 
   const [busy, setBusy] = useState(false);
+  const [notifyingPostId, setNotifyingPostId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   const resetForm = () => {
@@ -89,6 +97,7 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
     setCoverImageUrl('');
     setAuthorName('Equipe Clínica EmagreSLIM');
     setStatus('published');
+    setSendToSubscribers(true);
   };
 
   const loadPostIntoForm = (post: BlogPost) => {
@@ -100,6 +109,7 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
     setCoverImageUrl(post.coverImageUrl || '');
     setAuthorName(post.authorName || 'Equipe Clínica EmagreSLIM');
     setStatus(post.status);
+    setSendToSubscribers(false);
     setFeedback(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -140,7 +150,8 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
           content,
           coverImageUrl: coverImageUrl || undefined,
           authorName,
-          status
+          status,
+          sendToSubscribers: status === 'published' && sendToSubscribers
         })
       });
       const data = await res.json();
@@ -149,12 +160,25 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
         return;
       }
       onPostsUpdated(data.blogPosts || []);
+      if (Array.isArray(data.marketingCampaigns) && onCampaignsUpdated) {
+        onCampaignsUpdated(data.marketingCampaigns);
+      }
+      const nl = data.newsletterSummary as
+        | { sentCount: number; failedCount: number; skippedUnsubscribedCount: number; mode: string }
+        | undefined;
+      const newsletterNote = nl
+        ? ` E-mail disparado para ${nl.sentCount} contato(s)${
+            nl.skippedUnsubscribedCount > 0
+              ? ` (${nl.skippedUnsubscribedCount} cancelaram recebimento)`
+              : ''
+          }.`
+        : '';
       setFeedback({
         type: 'ok',
         text: editingId
-          ? 'Artigo atualizado com sucesso!'
+          ? `Artigo atualizado com sucesso!${newsletterNote}`
           : status === 'published'
-            ? 'Artigo publicado no Blog EmagreSLIM!'
+            ? `Artigo publicado no Blog EmagreSLIM!${newsletterNote}`
             : 'Rascunho salvo com sucesso!'
       });
       resetForm();
@@ -162,6 +186,44 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
       setFeedback({ type: 'error', text: 'Falha de comunicação ao salvar o artigo.' });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleNotifySubscribers = async (post: BlogPost) => {
+    setNotifyingPostId(post.id);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/blog/${encodeURIComponent(post.id)}/notify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({ audience: 'all' })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Erro ao enviar artigo por e-mail.' });
+        return;
+      }
+      if (Array.isArray(data.blogPosts)) onPostsUpdated(data.blogPosts);
+      if (Array.isArray(data.marketingCampaigns) && onCampaignsUpdated) {
+        onCampaignsUpdated(data.marketingCampaigns);
+      }
+      setFeedback({
+        type: 'ok',
+        text: `Artigo "${post.title}" enviado por e-mail para ${data.sentCount} contato(s)${
+          data.failedCount > 0 ? ` (${data.failedCount} falha(s))` : ''
+        }${
+          data.skippedUnsubscribedCount > 0
+            ? ` · ${data.skippedUnsubscribedCount} descadastrado(s) ignorado(s)`
+            : ''
+        }.`
+      });
+    } catch {
+      setFeedback({ type: 'error', text: 'Erro de conexão ao disparar e-mail do artigo.' });
+    } finally {
+      setNotifyingPostId(null);
     }
   };
 
@@ -365,17 +427,42 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
             />
           </div>
 
+          {status === 'published' && (
+            <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 cursor-pointer text-xs text-stone-800">
+              <input
+                type="checkbox"
+                checked={sendToSubscribers}
+                onChange={e => setSendToSubscribers(e.target.checked)}
+                className="mt-0.5 rounded border-stone-300 text-[#03422A] focus:ring-[#03422A]"
+              />
+              <span className="leading-relaxed">
+                <strong className="text-[#03422A]">
+                  Enviar este artigo por e-mail automaticamente ao publicar
+                </strong>{' '}
+                para todos os contatos ativos ({activeSubscribersCount}{' '}
+                {activeSubscribersCount === 1 ? 'contato' : 'contatos'} que fizeram avaliação). Todo
+                e-mail inclui o link de 1 clique <em>"Cancelar recebimento"</em> no rodapé.
+              </span>
+            </label>
+          )}
+
           <button
             type="submit"
             disabled={busy}
             className="px-6 py-3 rounded-xl bg-[#03422A] hover:bg-[#02311F] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold"
           >
             {busy
-              ? 'Salvando...'
+              ? sendToSubscribers && status === 'published'
+                ? 'Publicando e enviando e-mails...'
+                : 'Salvando...'
               : editingId
-                ? 'Salvar Alterações no Artigo'
+                ? sendToSubscribers && status === 'published'
+                  ? 'Salvar e Enviar por E-mail'
+                  : 'Salvar Alterações no Artigo'
                 : status === 'published'
-                  ? 'Publicar Artigo no Blog'
+                  ? sendToSubscribers
+                    ? 'Publicar e Enviar por E-mail'
+                    : 'Publicar Artigo no Blog'
                   : 'Salvar Rascunho'}
           </button>
         </form>
@@ -416,6 +503,15 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
                         {post.category} ·{' '}
                         {new Date(post.publishedAt).toLocaleDateString('pt-BR')}
                       </p>
+                      {post.newsletterSentAt && (
+                        <p className="text-[10px] font-medium text-[#03422A] inline-flex items-center gap-1 pt-0.5">
+                          <Mail className="w-3 h-3" />
+                          <span>
+                            Enviado por e-mail em{' '}
+                            {new Date(post.newsletterSentAt).toLocaleDateString('pt-BR')}
+                          </span>
+                        </p>
+                      )}
                     </div>
                     {post.coverImageUrl && (
                       <img
@@ -436,14 +532,31 @@ export const AdminBlogView: React.FC<AdminBlogViewProps> = ({
                       <span>Editar</span>
                     </button>
                     {post.status === 'published' && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenPublicBlog(post.slug)}
-                        className="px-2.5 py-1.5 rounded-lg bg-white border border-stone-200 hover:bg-stone-100 text-[#03422A] text-[11px] font-semibold inline-flex items-center gap-1"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        <span>Abrir</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPublicBlog(post.slug)}
+                          className="px-2.5 py-1.5 rounded-lg bg-white border border-stone-200 hover:bg-stone-100 text-[#03422A] text-[11px] font-semibold inline-flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Abrir</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={notifyingPostId === post.id || busy}
+                          onClick={() => void handleNotifySubscribers(post)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#03422A] hover:bg-[#02311F] disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>
+                            {notifyingPostId === post.id
+                              ? 'Enviando...'
+                              : post.newsletterSentAt
+                                ? 'Reenviar e-mail'
+                                : 'Enviar por e-mail'}
+                          </span>
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
